@@ -7,6 +7,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Calendar
 
 enum class RenderSharpness(val scaleMultiplier: Float, val displayName: String, val description: String) {
     BALANCED(2.2f, "Balanced (2.2x)", "Fast render speed, energy efficient"),
@@ -109,6 +110,24 @@ enum class BrowserSort(val displayName: String) {
     SIZE_SMALL("Smallest first")
 }
 
+enum class DailyGoalMode(val displayName: String, val shortLabel: String) {
+    PAGES_ONLY("Pages Only", "Pages"),
+    TIME_ONLY("Time Only", "Time"),
+    EITHER("Pages OR Time", "Pages or Time"),
+    BOTH("Pages AND Time", "Pages & Time")
+}
+
+enum class GoalWidgetStyle(val displayName: String) {
+    COMPACT("Compact"),
+    DETAILED("Detailed")
+}
+
+enum class TrackerChartMetric(val displayName: String) {
+    PAGES("Pages"),
+    MINUTES("Minutes"),
+    BOTH("Both")
+}
+
 data class AppSettings(
     val sharpness: RenderSharpness = RenderSharpness.HIGH_CLARITY,
     val prefetchMode: PrefetchMode = PrefetchMode.AGGRESSIVE,
@@ -133,7 +152,24 @@ data class AppSettings(
     val favoriteKeys: Set<String> = emptySet(),
     val browserSort: BrowserSort = BrowserSort.NAME_ASC,
     val browserFoldersFirst: Boolean = true,
-    val libraryAutoRescan: Boolean = true
+    val libraryAutoRescan: Boolean = true,
+    val dailyGoalMode: DailyGoalMode = DailyGoalMode.EITHER,
+    val dailyPagesTarget: Int = 15,
+    val dailyMinutesTarget: Int = 20,
+    val yearlyBooksTarget: Int = 12,
+    val showHomeGoalWidget: Boolean = true,
+    val homeGoalWidgetStyle: GoalWidgetStyle = GoalWidgetStyle.DETAILED,
+    val showEtaOnCards: Boolean = true,
+    val showTrackerBadgesOnCards: Boolean = true,
+    val autoSetCurrentlyReading: Boolean = true,
+    val autoPromptFinishPercent: Int = 95,
+    val pageDwellSeconds: Int = 3,
+    val streakFreezePerWeek: Int = 1,
+    val weekStartDay: Int = Calendar.SATURDAY,
+    val defaultChartRangeDays: Int = 7,
+    val defaultChartMetric: TrackerChartMetric = TrackerChartMetric.PAGES,
+    val heatmapWeeks: Int = 16,
+    val showGoalLineOnCharts: Boolean = true
 )
 
 class SettingsRepository(context: Context) {
@@ -168,6 +204,24 @@ class SettingsRepository(context: Context) {
         val browserFoldersFirst = prefs.getBoolean(KEY_BROWSER_FOLDERS_FIRST, true)
         val libraryAutoRescan = prefs.getBoolean(KEY_LIBRARY_AUTO_RESCAN, true)
 
+        val dailyGoalModeName = prefs.getString(KEY_DAILY_GOAL_MODE, DailyGoalMode.EITHER.name)
+        val dailyPagesTarget = prefs.getInt(KEY_DAILY_PAGES_TARGET, 15).coerceIn(1, 500)
+        val dailyMinutesTarget = prefs.getInt(KEY_DAILY_MINUTES_TARGET, 20).coerceIn(1, 480)
+        val yearlyBooksTarget = prefs.getInt(KEY_YEARLY_BOOKS_TARGET, 12).coerceIn(1, 365)
+        val showHomeGoalWidget = prefs.getBoolean(KEY_SHOW_HOME_GOAL_WIDGET, true)
+        val homeGoalWidgetStyleName = prefs.getString(KEY_HOME_GOAL_WIDGET_STYLE, GoalWidgetStyle.DETAILED.name)
+        val showEtaOnCards = prefs.getBoolean(KEY_SHOW_ETA_ON_CARDS, true)
+        val showTrackerBadgesOnCards = prefs.getBoolean(KEY_SHOW_TRACKER_BADGES_ON_CARDS, true)
+        val autoSetCurrentlyReading = prefs.getBoolean(KEY_AUTO_SET_CURRENTLY_READING, true)
+        val autoPromptFinishPercent = normalizeFinishPercent(prefs.getInt(KEY_AUTO_PROMPT_FINISH_PERCENT, 95))
+        val pageDwellSeconds = prefs.getInt(KEY_PAGE_DWELL_SECONDS, 3).coerceIn(1, 15)
+        val streakFreezePerWeek = prefs.getInt(KEY_STREAK_FREEZE_PER_WEEK, 1).coerceIn(0, 2)
+        val weekStartDay = normalizeWeekStartDay(prefs.getInt(KEY_WEEK_START_DAY, Calendar.SATURDAY))
+        val defaultChartRangeDays = normalizeChartRangeDays(prefs.getInt(KEY_DEFAULT_CHART_RANGE_DAYS, 7))
+        val defaultChartMetricName = prefs.getString(KEY_DEFAULT_CHART_METRIC, TrackerChartMetric.PAGES.name)
+        val heatmapWeeks = normalizeHeatmapWeeks(prefs.getInt(KEY_HEATMAP_WEEKS, 16))
+        val showGoalLineOnCharts = prefs.getBoolean(KEY_SHOW_GOAL_LINE_ON_CHARTS, true)
+
         return AppSettings(
             sharpness = parseEnum(sharpnessName, RenderSharpness.HIGH_CLARITY),
             prefetchMode = parseEnum(prefetchName, PrefetchMode.AGGRESSIVE),
@@ -192,7 +246,24 @@ class SettingsRepository(context: Context) {
             favoriteKeys = favoriteKeys,
             browserSort = parseEnum(browserSortName, BrowserSort.NAME_ASC),
             browserFoldersFirst = browserFoldersFirst,
-            libraryAutoRescan = libraryAutoRescan
+            libraryAutoRescan = libraryAutoRescan,
+            dailyGoalMode = parseEnum(dailyGoalModeName, DailyGoalMode.EITHER),
+            dailyPagesTarget = dailyPagesTarget,
+            dailyMinutesTarget = dailyMinutesTarget,
+            yearlyBooksTarget = yearlyBooksTarget,
+            showHomeGoalWidget = showHomeGoalWidget,
+            homeGoalWidgetStyle = parseEnum(homeGoalWidgetStyleName, GoalWidgetStyle.DETAILED),
+            showEtaOnCards = showEtaOnCards,
+            showTrackerBadgesOnCards = showTrackerBadgesOnCards,
+            autoSetCurrentlyReading = autoSetCurrentlyReading,
+            autoPromptFinishPercent = autoPromptFinishPercent,
+            pageDwellSeconds = pageDwellSeconds,
+            streakFreezePerWeek = streakFreezePerWeek,
+            weekStartDay = weekStartDay,
+            defaultChartRangeDays = defaultChartRangeDays,
+            defaultChartMetric = parseEnum(defaultChartMetricName, TrackerChartMetric.PAGES),
+            heatmapWeeks = heatmapWeeks,
+            showGoalLineOnCharts = showGoalLineOnCharts
         )
     }
 
@@ -343,6 +414,118 @@ class SettingsRepository(context: Context) {
         _settings.value = _settings.value.copy(libraryAutoRescan = enabled)
     }
 
+    fun updateDailyGoalMode(mode: DailyGoalMode) {
+        prefs.edit().putString(KEY_DAILY_GOAL_MODE, mode.name).apply()
+        _settings.value = _settings.value.copy(dailyGoalMode = mode)
+    }
+
+    fun updateDailyPagesTarget(pages: Int) {
+        val clamped = pages.coerceIn(1, 500)
+        prefs.edit().putInt(KEY_DAILY_PAGES_TARGET, clamped).apply()
+        _settings.value = _settings.value.copy(dailyPagesTarget = clamped)
+    }
+
+    fun updateDailyMinutesTarget(minutes: Int) {
+        val clamped = minutes.coerceIn(1, 480)
+        prefs.edit().putInt(KEY_DAILY_MINUTES_TARGET, clamped).apply()
+        _settings.value = _settings.value.copy(dailyMinutesTarget = clamped)
+    }
+
+    fun updateYearlyBooksTarget(books: Int) {
+        val clamped = books.coerceIn(1, 365)
+        prefs.edit().putInt(KEY_YEARLY_BOOKS_TARGET, clamped).apply()
+        _settings.value = _settings.value.copy(yearlyBooksTarget = clamped)
+    }
+
+    fun updateShowHomeGoalWidget(show: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_HOME_GOAL_WIDGET, show).apply()
+        _settings.value = _settings.value.copy(showHomeGoalWidget = show)
+    }
+
+    fun updateHomeGoalWidgetStyle(style: GoalWidgetStyle) {
+        prefs.edit().putString(KEY_HOME_GOAL_WIDGET_STYLE, style.name).apply()
+        _settings.value = _settings.value.copy(homeGoalWidgetStyle = style)
+    }
+
+    fun updateShowEtaOnCards(show: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_ETA_ON_CARDS, show).apply()
+        _settings.value = _settings.value.copy(showEtaOnCards = show)
+    }
+
+    fun updateShowTrackerBadgesOnCards(show: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_TRACKER_BADGES_ON_CARDS, show).apply()
+        _settings.value = _settings.value.copy(showTrackerBadgesOnCards = show)
+    }
+
+    fun updateAutoSetCurrentlyReading(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_SET_CURRENTLY_READING, enabled).apply()
+        _settings.value = _settings.value.copy(autoSetCurrentlyReading = enabled)
+    }
+
+    fun updateAutoPromptFinishPercent(percent: Int) {
+        val normalized = normalizeFinishPercent(percent)
+        prefs.edit().putInt(KEY_AUTO_PROMPT_FINISH_PERCENT, normalized).apply()
+        _settings.value = _settings.value.copy(autoPromptFinishPercent = normalized)
+    }
+
+    fun updatePageDwellSeconds(seconds: Int) {
+        val clamped = seconds.coerceIn(1, 15)
+        prefs.edit().putInt(KEY_PAGE_DWELL_SECONDS, clamped).apply()
+        _settings.value = _settings.value.copy(pageDwellSeconds = clamped)
+    }
+
+    fun updateStreakFreezePerWeek(freezes: Int) {
+        val clamped = freezes.coerceIn(0, 2)
+        prefs.edit().putInt(KEY_STREAK_FREEZE_PER_WEEK, clamped).apply()
+        _settings.value = _settings.value.copy(streakFreezePerWeek = clamped)
+    }
+
+    fun updateWeekStartDay(calendarDay: Int) {
+        val normalized = normalizeWeekStartDay(calendarDay)
+        prefs.edit().putInt(KEY_WEEK_START_DAY, normalized).apply()
+        _settings.value = _settings.value.copy(weekStartDay = normalized)
+    }
+
+    fun updateDefaultChartRangeDays(days: Int) {
+        val normalized = normalizeChartRangeDays(days)
+        prefs.edit().putInt(KEY_DEFAULT_CHART_RANGE_DAYS, normalized).apply()
+        _settings.value = _settings.value.copy(defaultChartRangeDays = normalized)
+    }
+
+    fun updateDefaultChartMetric(metric: TrackerChartMetric) {
+        prefs.edit().putString(KEY_DEFAULT_CHART_METRIC, metric.name).apply()
+        _settings.value = _settings.value.copy(defaultChartMetric = metric)
+    }
+
+    fun updateHeatmapWeeks(weeks: Int) {
+        val normalized = normalizeHeatmapWeeks(weeks)
+        prefs.edit().putInt(KEY_HEATMAP_WEEKS, normalized).apply()
+        _settings.value = _settings.value.copy(heatmapWeeks = normalized)
+    }
+
+    fun updateShowGoalLineOnCharts(show: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_GOAL_LINE_ON_CHARTS, show).apply()
+        _settings.value = _settings.value.copy(showGoalLineOnCharts = show)
+    }
+
+    private fun normalizeFinishPercent(percent: Int): Int =
+        if (percent <= 0) 0 else percent.coerceIn(50, 100)
+
+    private fun normalizeWeekStartDay(day: Int): Int = when (day) {
+        Calendar.SATURDAY, Calendar.SUNDAY, Calendar.MONDAY -> day
+        else -> Calendar.SATURDAY
+    }
+
+    private fun normalizeChartRangeDays(days: Int): Int = when (days) {
+        7, 30, 90 -> days
+        else -> 7
+    }
+
+    private fun normalizeHeatmapWeeks(weeks: Int): Int = when (weeks) {
+        12, 16, 24, 52 -> weeks
+        else -> 16
+    }
+
     private inline fun <reified T : Enum<T>> parseEnum(name: String?, default: T): T {
         if (name == null) return default
         return try {
@@ -377,6 +560,23 @@ class SettingsRepository(context: Context) {
         private const val KEY_BROWSER_SORT = "browser_sort"
         private const val KEY_BROWSER_FOLDERS_FIRST = "browser_folders_first"
         private const val KEY_LIBRARY_AUTO_RESCAN = "library_auto_rescan"
+        private const val KEY_DAILY_GOAL_MODE = "daily_goal_mode"
+        private const val KEY_DAILY_PAGES_TARGET = "daily_pages_target"
+        private const val KEY_DAILY_MINUTES_TARGET = "daily_minutes_target"
+        private const val KEY_YEARLY_BOOKS_TARGET = "yearly_books_target"
+        private const val KEY_SHOW_HOME_GOAL_WIDGET = "show_home_goal_widget"
+        private const val KEY_HOME_GOAL_WIDGET_STYLE = "home_goal_widget_style"
+        private const val KEY_SHOW_ETA_ON_CARDS = "show_eta_on_cards"
+        private const val KEY_SHOW_TRACKER_BADGES_ON_CARDS = "show_tracker_badges_on_cards"
+        private const val KEY_AUTO_SET_CURRENTLY_READING = "auto_set_currently_reading"
+        private const val KEY_AUTO_PROMPT_FINISH_PERCENT = "auto_prompt_finish_percent"
+        private const val KEY_PAGE_DWELL_SECONDS = "page_dwell_seconds"
+        private const val KEY_STREAK_FREEZE_PER_WEEK = "streak_freeze_per_week"
+        private const val KEY_WEEK_START_DAY = "week_start_day"
+        private const val KEY_DEFAULT_CHART_RANGE_DAYS = "default_chart_range_days"
+        private const val KEY_DEFAULT_CHART_METRIC = "default_chart_metric"
+        private const val KEY_HEATMAP_WEEKS = "heatmap_weeks"
+        private const val KEY_SHOW_GOAL_LINE_ON_CHARTS = "show_goal_line_on_charts"
 
         @Volatile
         private var instance: SettingsRepository? = null

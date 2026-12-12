@@ -22,6 +22,12 @@ import com.example.data.repository.PdfRepository
 import com.example.data.settings.AppSettings
 import com.example.data.settings.BrowserSort
 import com.example.data.settings.SettingsRepository
+import com.example.data.tracker.BookNote
+import com.example.data.tracker.BookNoteType
+import com.example.data.tracker.BookTrackerEntry
+import com.example.data.tracker.ReadingStatus
+import com.example.data.tracker.TodayGoalSummary
+import com.example.data.tracker.TrackerRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,10 +36,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 sealed interface BrowserItem {
     val key: String
@@ -66,6 +74,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private val libraryRepository = LibraryRepository.getInstance(application)
     private val settingsRepository = SettingsRepository.getInstance(application)
+    private val trackerRepository = TrackerRepository.getInstance(application)
     private val pdfRepository: PdfRepository = run {
         val db = AppDatabase.getDatabase(application)
         PdfRepository(application, db.pdfRecentDao(), db.pdfBookmarkDao())
@@ -75,6 +84,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     val scanState: StateFlow<ScanState> = libraryRepository.scanState
     val tree: StateFlow<LibraryTree> = libraryRepository.tree
     val appSettings: StateFlow<AppSettings> = settingsRepository.settings
+    val trackerBooks: StateFlow<Map<String, BookTrackerEntry>> = trackerRepository.books
+    val allBookNotes: StateFlow<List<BookNote>> = trackerRepository.notes
+    val noteCountsByDocKey: StateFlow<Map<String, Int>> = trackerRepository.notes
+        .map { notes -> notes.groupingBy { it.docKey }.eachCount() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = trackerRepository.notes.value.groupingBy { it.docKey }.eachCount()
+        )
+    val todaySummary: StateFlow<TodayGoalSummary> = trackerRepository.todaySummary
 
     private val locationFlow = MutableStateFlow<String?>(null)
 
@@ -316,6 +335,106 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             withContext(Dispatchers.Main) {
                 onDone(pdfs.size)
             }
+        }
+    }
+
+    fun batchSetReadingStatus(
+        pdfs: List<LibraryPdf>,
+        matchedRecentUrisByKey: Map<String, String> = emptyMap(),
+        pageCountsByKey: Map<String, Int> = emptyMap(),
+        status: ReadingStatus,
+        onDone: (Int) -> Unit = {}
+    ) {
+        if (pdfs.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            for (pdf in pdfs) {
+                val selKey = selectionKey(pdf)
+                val matchedUri = matchedRecentUrisByKey[selKey]
+                val targetUri = matchedUri?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                    ?: pdfRepository.resolveIdentityUri(resolveOpenUri(pdf))
+                val docKey = PdfDocumentStorage.getDocumentKey(targetUri)
+                val pageCount = pageCountsByKey[selKey] ?: 0
+                trackerRepository.setBookStatusByKey(
+                    docKey = docKey,
+                    uriString = targetUri.toString(),
+                    fileName = pdf.name,
+                    pageCount = pageCount,
+                    status = status
+                )
+            }
+            withContext(Dispatchers.Main) {
+                onDone(pdfs.size)
+            }
+        }
+    }
+
+    fun setBookStatusByKey(
+        docKey: String,
+        uriString: String,
+        fileName: String,
+        pageCount: Int,
+        status: ReadingStatus
+    ) {
+        viewModelScope.launch {
+            trackerRepository.setBookStatusByKey(docKey, uriString, fileName, pageCount, status)
+        }
+    }
+
+    fun setBookRatingAndReview(
+        docKey: String,
+        uriString: String,
+        fileName: String,
+        pageCount: Int,
+        rating: Float,
+        reviewComment: String
+    ) {
+        viewModelScope.launch {
+            trackerRepository.setBookRatingAndReview(docKey, uriString, fileName, pageCount, rating, reviewComment)
+        }
+    }
+
+    fun updateBookDates(
+        docKey: String,
+        uriString: String,
+        fileName: String,
+        pageCount: Int,
+        startedAt: Long?,
+        finishedAt: Long?
+    ) {
+        viewModelScope.launch {
+            trackerRepository.updateBookDates(docKey, startedAt, finishedAt, uriString, fileName, pageCount)
+        }
+    }
+
+    fun addOrUpdateBookNote(
+        docKey: String,
+        fileName: String,
+        noteId: String?,
+        pageIndex: Int?,
+        noteType: BookNoteType,
+        title: String,
+        content: String
+    ) {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            trackerRepository.addOrUpdateNote(
+                BookNote(
+                    id = noteId ?: UUID.randomUUID().toString(),
+                    docKey = docKey,
+                    fileName = fileName,
+                    pageIndex = pageIndex,
+                    noteType = noteType,
+                    title = title,
+                    content = trimmed
+                )
+            )
+        }
+    }
+
+    fun deleteBookNote(noteId: String) {
+        viewModelScope.launch {
+            trackerRepository.deleteNote(noteId)
         }
     }
 

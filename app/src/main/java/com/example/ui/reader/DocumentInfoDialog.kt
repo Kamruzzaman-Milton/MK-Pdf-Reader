@@ -14,6 +14,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,12 +25,17 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.pdf.PdfDocumentInfo
 import com.example.data.settings.ReadingStats
+import com.example.data.tracker.BookTrackerEntry
+import com.example.data.tracker.ReadingStatus
 import java.util.Locale
 
 @Composable
 fun DocumentInfoDialog(
     documentInfo: PdfDocumentInfo,
     timeSpentMs: Long = 0L,
+    trackerEntry: BookTrackerEntry? = null,
+    notesCount: Int = 0,
+    onEditInTracker: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     fun formatFileSize(bytes: Long): String {
@@ -75,6 +81,27 @@ fun DocumentInfoDialog(
                     label = "Time Spent",
                     value = ReadingStats.formatDuration(timeSpentMs)
                 )
+                if (trackerEntry != null && trackerEntry.status != ReadingStatus.NONE) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    InfoRow(
+                        label = "Status",
+                        value = trackerEntry.status.displayName
+                    )
+                }
+                if (trackerEntry != null && trackerEntry.rating > 0f) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    InfoRow(
+                        label = "Rating",
+                        value = String.format(Locale.US, "★ %.1f / 5.0", trackerEntry.rating)
+                    )
+                }
+                if (notesCount > 0) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    InfoRow(
+                        label = "Notes",
+                        value = "$notesCount saved"
+                    )
+                }
             }
         },
         confirmButton = {
@@ -84,7 +111,20 @@ fun DocumentInfoDialog(
             ) {
                 Text("Close")
             }
-        }
+        },
+        dismissButton = if (onEditInTracker != null) {
+            {
+                TextButton(
+                    onClick = {
+                        onDismiss()
+                        onEditInTracker()
+                    },
+                    modifier = Modifier.testTag("info_edit_tracker_btn")
+                ) {
+                    Text("Edit in Tracker")
+                }
+            }
+        } else null
     )
 }
 

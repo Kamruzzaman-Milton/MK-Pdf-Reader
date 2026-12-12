@@ -57,10 +57,13 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.BrightnessLow
 import androidx.compose.material.icons.filled.BrightnessMedium
+import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.PlayArrow
@@ -129,7 +132,12 @@ import com.example.data.settings.AppSettings
 import com.example.data.settings.PageColorTone
 import com.example.data.settings.ReaderOrientation
 import com.example.data.settings.ReadingStats
+import com.example.data.tracker.ReadingStatus
+import com.example.data.tracker.TrackerCalculators
 import com.example.ui.components.PdfPageView
+import com.example.ui.tracker.BookCompletionDialog
+import com.example.ui.tracker.BookTrackerDetailSheet
+import com.example.ui.tracker.QuickNoteDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -219,10 +227,29 @@ fun PdfReaderScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
+    val todaySummary by viewModel.todaySummary.collectAsStateWithLifecycle()
+    val currentBookTrackerEntry by viewModel.currentBookTrackerEntry.collectAsStateWithLifecycle()
+    val currentBookNotes by viewModel.currentBookNotes.collectAsStateWithLifecycle()
+    val shouldShowFinishPrompt by viewModel.shouldShowFinishPrompt.collectAsStateWithLifecycle()
     val engine = viewModel.engine
     val context = LocalContext.current
 
     var orientationFeedbackText by remember { mutableStateOf<String?>(null) }
+    var showManualCompletionCelebration by remember { mutableStateOf(false) }
+    var unlockedBannerTitle by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(viewModel) {
+        viewModel.newlyUnlockedAchievement.collect { def ->
+            unlockedBannerTitle = def.title
+        }
+    }
+
+    LaunchedEffect(unlockedBannerTitle) {
+        if (unlockedBannerTitle != null) {
+            delay(3200)
+            unlockedBannerTitle = null
+        }
+    }
 
     // Dynamic Orientation Handler
     LaunchedEffect(uiState.currentOrientation) {
@@ -300,6 +327,14 @@ fun PdfReaderScreen(
     BackHandler {
         if (uiState.isFullscreen) {
             viewModel.toggleFullscreen()
+        } else if (shouldShowFinishPrompt) {
+            viewModel.dismissFinishPrompt()
+        } else if (showManualCompletionCelebration) {
+            showManualCompletionCelebration = false
+        } else if (uiState.showQuickNoteDialog) {
+            viewModel.showQuickNoteDialog(false)
+        } else if (uiState.showBookTrackerSheet) {
+            viewModel.showBookTrackerSheet(false)
         } else if (uiState.showPageOverview) {
             viewModel.showPageOverview(false)
         } else if (uiState.showBookmarksSheet) {
@@ -334,6 +369,9 @@ fun PdfReaderScreen(
         DocumentInfoDialog(
             documentInfo = docInfo,
             timeSpentMs = timeSpentMs,
+            trackerEntry = currentBookTrackerEntry,
+            notesCount = currentBookNotes.size,
+            onEditInTracker = { viewModel.showBookTrackerSheet(true) },
             onDismiss = { viewModel.showInfoDialog(false) }
         )
     }
@@ -368,6 +406,9 @@ fun PdfReaderScreen(
             currentPageIndex = uiState.currentPage,
             totalPages = uiState.totalPages,
             isCurrentPageBookmarked = uiState.isCurrentPageBookmarked,
+            notesCount = currentBookNotes.size,
+            onAddQuickNote = { viewModel.showQuickNoteDialog(true) },
+            onOpenBookTracker = { viewModel.showBookTrackerSheet(true) },
             onDismiss = { viewModel.showBookmarksSheet(false) },
             onJumpToPage = { pageNum -> viewModel.jumpToPage(pageNum) },
             onDeleteBookmark = { bookmark -> viewModel.deleteBookmark(bookmark) },
@@ -404,6 +445,101 @@ fun PdfReaderScreen(
             documentTitle = uiState.documentInfo?.fileName ?: "Page Overview",
             onDismiss = { viewModel.showPageOverview(false) },
             onJumpToPage = { pageNum -> viewModel.jumpToPage(pageNum) }
+        )
+    }
+
+    if (uiState.showQuickNoteDialog) {
+        QuickNoteDialog(
+            currentPageIndex = uiState.currentPage,
+            onDismiss = { viewModel.showQuickNoteDialog(false) },
+            onSave = { pageIdx, noteType, title, content ->
+                viewModel.saveQuickNote(
+                    pageIndex = pageIdx,
+                    noteType = noteType,
+                    title = title,
+                    content = content
+                )
+            }
+        )
+    }
+
+    if (uiState.showBookTrackerSheet && uiState.documentInfo != null) {
+        val docInfo = uiState.documentInfo!!
+        val docKey = remember(docInfo.uri) { PdfDocumentStorage.getDocumentKey(docInfo.uri) }
+        val etaInfo = remember(uiState.totalPages, uiState.currentPage, currentBookTrackerEntry?.status, todaySummary.pagesPerHour) {
+            TrackerCalculators.computeEta(
+                pageCount = uiState.totalPages,
+                lastReadPage = uiState.currentPage,
+                status = currentBookTrackerEntry?.status,
+                pagesPerHour = todaySummary.pagesPerHour
+            )
+        }
+        BookTrackerDetailSheet(
+            docKey = docKey,
+            uriString = docInfo.uri.toString(),
+            fileName = docInfo.fileName,
+            pageCount = uiState.totalPages,
+            lastReadPage = uiState.currentPage,
+            trackerEntry = currentBookTrackerEntry,
+            notes = currentBookNotes,
+            etaInfo = etaInfo,
+            currentReaderPageIndex = uiState.currentPage,
+            onSetStatus = { newStatus ->
+                val wasFinished = currentBookTrackerEntry?.status == ReadingStatus.FINISHED
+                viewModel.updateBookStatus(newStatus)
+                if (newStatus == ReadingStatus.FINISHED && !wasFinished) {
+                    viewModel.showBookTrackerSheet(false)
+                    showManualCompletionCelebration = true
+                }
+            },
+            onSaveRatingAndReview = { rating, review ->
+                viewModel.updateBookRatingAndReview(rating, review)
+            },
+            onUpdateDates = { startedAt, finishedAt ->
+                viewModel.updateBookDates(startedAt, finishedAt)
+            },
+            onAddOrUpdateNote = { noteId, pageIdx, type, title, content ->
+                viewModel.saveQuickNote(
+                    pageIndex = pageIdx,
+                    noteType = type,
+                    title = title,
+                    content = content,
+                    existingNoteId = noteId
+                )
+            },
+            onDeleteNote = { noteId -> viewModel.deleteBookNote(noteId) },
+            onJumpToPage = { pageNum -> viewModel.jumpToPage(pageNum) },
+            onDismiss = { viewModel.showBookTrackerSheet(false) }
+        )
+    }
+
+    if ((shouldShowFinishPrompt || showManualCompletionCelebration) && uiState.documentInfo != null) {
+        val docInfo = uiState.documentInfo!!
+        val docKey = remember(docInfo.uri) { PdfDocumentStorage.getDocumentKey(docInfo.uri) }
+        val timeSpentMs = remember(docKey, shouldShowFinishPrompt, showManualCompletionCelebration) {
+            ReadingStats.totalFor(context, docKey)
+        }
+        BookCompletionDialog(
+            bookTitle = docInfo.fileName,
+            totalPages = uiState.totalPages,
+            pagesReadCount = maxOf(currentBookTrackerEntry?.uniquePagesRead ?: 0, uiState.currentPage + 1),
+            timeSpentMs = timeSpentMs,
+            pagesPerHour = todaySummary.pagesPerHour,
+            startedAt = currentBookTrackerEntry?.startedAt,
+            initialRating = currentBookTrackerEntry?.rating ?: 0f,
+            initialReview = currentBookTrackerEntry?.reviewComment ?: "",
+            onDismiss = {
+                showManualCompletionCelebration = false
+                viewModel.dismissFinishPrompt()
+            },
+            onSave = { markFinished, rating, review ->
+                showManualCompletionCelebration = false
+                viewModel.completeBookFromPrompt(
+                    markFinished = markFinished,
+                    rating = rating,
+                    reviewComment = review
+                )
+            }
         )
     }
 
@@ -556,7 +692,9 @@ fun PdfReaderScreen(
                     readingMode = uiState.readingMode,
                     isAutoScrolling = uiState.isAutoScrolling,
                     onOpenPageOverview = { viewModel.showPageOverview(true) },
-                    onToggleAutoScroll = { viewModel.toggleAutoScrolling() }
+                    onToggleAutoScroll = { viewModel.toggleAutoScrolling() },
+                    onOpenQuickNote = { viewModel.showQuickNoteDialog(true) },
+                    onOpenBookTracker = { viewModel.showBookTrackerSheet(true) }
                 )
             }
 
@@ -688,6 +826,43 @@ fun PdfReaderScreen(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
                     )
+                }
+            }
+
+            // Celebratory Achievement Unlocked Pill Banner (non-intrusive)
+            AnimatedVisibility(
+                visible = unlockedBannerTitle != null,
+                enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = if (uiState.isFullscreen) 16.dp else 72.dp, start = 16.dp, end = 16.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.testTag("achievement_unlocked_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.EmojiEvents,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Achievement Unlocked: ${unlockedBannerTitle.orEmpty()}!",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
 
@@ -1163,7 +1338,9 @@ private fun ReaderTopBar(
     readingMode: ReadingMode = ReadingMode.VERTICAL,
     isAutoScrolling: Boolean = false,
     onOpenPageOverview: () -> Unit = {},
-    onToggleAutoScroll: () -> Unit = {}
+    onToggleAutoScroll: () -> Unit = {},
+    onOpenQuickNote: () -> Unit = {},
+    onOpenBookTracker: () -> Unit = {}
 ) {
     var showMoreMenu by remember { mutableStateOf(false) }
     Surface(
@@ -1295,6 +1472,34 @@ private fun ReaderTopBar(
                                 onToggleAutoScroll()
                             },
                             modifier = Modifier.testTag("menu_auto_scroll")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Quick Note / Quote") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.EditNote,
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                onOpenQuickNote()
+                            },
+                            modifier = Modifier.testTag("menu_quick_note")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Book Tracker & Rating") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Insights,
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                onOpenBookTracker()
+                            },
+                            modifier = Modifier.testTag("menu_book_tracker")
                         )
                     }
                 }

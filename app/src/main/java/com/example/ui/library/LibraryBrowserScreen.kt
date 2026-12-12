@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Check
@@ -37,9 +38,11 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
@@ -65,6 +68,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -109,6 +113,13 @@ import com.example.data.pdf.PdfDocumentStorage
 import com.example.data.settings.AppSettings
 import com.example.data.settings.BrowserSort
 import com.example.data.settings.ReadingStats
+import com.example.data.tracker.BookNote
+import com.example.data.tracker.BookNoteType
+import com.example.data.tracker.BookTrackerEntry
+import com.example.data.tracker.ReadingStatus
+import com.example.data.tracker.TodayGoalSummary
+import com.example.data.tracker.TrackerCalculators
+import com.example.ui.tracker.BookTrackerDetailSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
@@ -154,6 +165,16 @@ fun LibraryBrowserScreen(
     onToggleFavorite: (LibraryPdf, String?) -> Unit = { _, _ -> },
     onFavoriteSelected: (List<LibraryPdf>, Map<String, String>) -> Unit = { _, _ -> },
     onDeletePdfs: (List<LibraryPdf>, (Int, Int) -> Unit) -> Unit = { _, cb -> cb(0, 0) },
+    trackerBooks: Map<String, BookTrackerEntry> = emptyMap(),
+    allBookNotes: List<BookNote> = emptyList(),
+    noteCountsByDocKey: Map<String, Int> = emptyMap(),
+    todaySummary: TodayGoalSummary = TodayGoalSummary(),
+    onSetBookStatus: (docKey: String, uriString: String, fileName: String, pageCount: Int, status: ReadingStatus) -> Unit = { _, _, _, _, _ -> },
+    onBatchSetReadingStatus: (pdfs: List<LibraryPdf>, matchedUrisByKey: Map<String, String>, pageCountsByKey: Map<String, Int>, status: ReadingStatus) -> Unit = { _, _, _, _ -> },
+    onSaveRatingAndReview: (docKey: String, uriString: String, fileName: String, pageCount: Int, rating: Float, reviewComment: String) -> Unit = { _, _, _, _, _, _ -> },
+    onUpdateBookDates: (docKey: String, uriString: String, fileName: String, pageCount: Int, startedAt: Long?, finishedAt: Long?) -> Unit = { _, _, _, _, _, _ -> },
+    onAddOrUpdateNote: (docKey: String, fileName: String, noteId: String?, pageIndex: Int?, noteType: BookNoteType, title: String, content: String) -> Unit = { _, _, _, _, _, _, _ -> },
+    onDeleteNote: (noteId: String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -175,7 +196,9 @@ fun LibraryBrowserScreen(
         mutableStateOf(if (isSearchActive) searchQuery.trim() else "")
     }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showBatchStatusMenu by remember { mutableStateOf(false) }
     var detailsPdf by remember { mutableStateOf<LibraryPdf?>(null) }
+    var trackerPdf by remember { mutableStateOf<LibraryPdf?>(null) }
     var pendingDeletePdfs by remember { mutableStateOf<List<LibraryPdf>>(emptyList()) }
     val searchFocusRequester = remember { FocusRequester() }
 
@@ -335,6 +358,51 @@ fun LibraryBrowserScreen(
                             modifier = Modifier.testTag("library_selection_add_recents_btn")
                         ) {
                             Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = "Add to Recents")
+                        }
+                        Box {
+                            IconButton(
+                                onClick = { showBatchStatusMenu = true },
+                                modifier = Modifier.testTag("library_selection_reading_list_btn")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = "Reading List")
+                            }
+                            DropdownMenu(
+                                expanded = showBatchStatusMenu,
+                                onDismissRequest = { showBatchStatusMenu = false }
+                            ) {
+                                listOf(
+                                    ReadingStatus.WANT_TO_READ,
+                                    ReadingStatus.CURRENTLY_READING,
+                                    ReadingStatus.FINISHED,
+                                    ReadingStatus.ON_HOLD
+                                ).forEach { statusOption ->
+                                    DropdownMenuItem(
+                                        text = { Text(statusOption.displayName) },
+                                        onClick = {
+                                            showBatchStatusMenu = false
+                                            val targets = selectedPdfObjects
+                                            if (targets.isNotEmpty()) {
+                                                val matchedMap = HashMap<String, String>()
+                                                val pageCountsMap = HashMap<String, Int>()
+                                                for (pdf in targets) {
+                                                    val r = (pdf.path?.let { recentsByPathOrUri[it] }) ?: recentsByPathOrUri[pdf.uri]
+                                                    if (r != null) {
+                                                        val sk = LibraryViewModel.selectionKey(pdf)
+                                                        matchedMap[sk] = r.uriString
+                                                        if (r.pageCount > 0) pageCountsMap[sk] = r.pageCount
+                                                    }
+                                                }
+                                                onBatchSetReadingStatus(targets, matchedMap, pageCountsMap, statusOption)
+                                                onClearSelection()
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar("Marked ${targets.size} as ${statusOption.displayName}")
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("batch_status_${statusOption.name}")
+                                    )
+                                }
+                            }
                         }
                         IconButton(
                             onClick = {
@@ -568,11 +636,18 @@ fun LibraryBrowserScreen(
                 val selKey = remember(pdf.path, pdf.uri) { LibraryViewModel.selectionKey(pdf) }
                 val isSelected = selKey in selectedKeys
 
+                val activeDocKey = recentDocKey ?: primaryDocKey
+                val trackerEntry = trackerBooks[activeDocKey] ?: trackerBooks[primaryDocKey]
+                val noteCount = noteCountsByDocKey[activeDocKey] ?: noteCountsByDocKey[primaryDocKey] ?: 0
+
                 BrowserPdfRow(
                     pdf = pdf,
                     targetUri = targetUri,
-                    docKey = recentDocKey ?: primaryDocKey,
+                    docKey = activeDocKey,
                     recentItem = matchedRecent,
+                    trackerEntry = trackerEntry,
+                    noteCount = noteCount,
+                    showTrackerBadges = appSettings.showTrackerBadgesOnCards,
                     subtitlePath = subtitlePath,
                     dateFormatter = dateFormatter,
                     isSelectionMode = isSelectionMode,
@@ -596,6 +671,7 @@ fun LibraryBrowserScreen(
                     onMenuToggleFavorite = {
                         onToggleFavorite(pdf, matchedRecent?.uriString)
                     },
+                    onMenuTracker = { trackerPdf = pdf },
                     onMenuDetails = { detailsPdf = pdf },
                     onMenuCopyPath = {
                         val pathText = pdf.path ?: pdf.uri
@@ -936,6 +1012,51 @@ fun LibraryBrowserScreen(
             }
         )
     }
+
+    val trackerTargetPdf = trackerPdf
+    if (trackerTargetPdf != null) {
+        val matchedRecent = (trackerTargetPdf.path?.let { recentsByPathOrUri[it] }) ?: recentsByPathOrUri[trackerTargetPdf.uri]
+        val targetUri = remember(trackerTargetPdf.path, trackerTargetPdf.uri) { resolveTargetUri(trackerTargetPdf) }
+        val resolvedUriString = matchedRecent?.uriString ?: targetUri.toString()
+        val docKey = remember(resolvedUriString) { PdfDocumentStorage.getDocumentKey(Uri.parse(resolvedUriString)) }
+        val entry = trackerBooks[docKey]
+        val notes = remember(allBookNotes, docKey) { allBookNotes.filter { it.docKey == docKey } }
+        val pageCount = matchedRecent?.pageCount ?: (entry?.pageCount ?: 0)
+        val lastReadPage = matchedRecent?.lastReadPage ?: 0
+        val etaInfo = remember(pageCount, lastReadPage, entry?.status, todaySummary.pagesPerHour) {
+            TrackerCalculators.computeEta(
+                pageCount = pageCount,
+                lastReadPage = lastReadPage,
+                status = entry?.status,
+                pagesPerHour = todaySummary.pagesPerHour
+            )
+        }
+        BookTrackerDetailSheet(
+            docKey = docKey,
+            uriString = resolvedUriString,
+            fileName = trackerTargetPdf.name,
+            pageCount = pageCount,
+            lastReadPage = lastReadPage,
+            thumbnailPath = matchedRecent?.thumbnailPath,
+            trackerEntry = entry,
+            notes = notes,
+            etaInfo = etaInfo,
+            onSetStatus = { status ->
+                onSetBookStatus(docKey, resolvedUriString, trackerTargetPdf.name, pageCount, status)
+            },
+            onSaveRatingAndReview = { rating, review ->
+                onSaveRatingAndReview(docKey, resolvedUriString, trackerTargetPdf.name, pageCount, rating, review)
+            },
+            onUpdateDates = { startedAt, finishedAt ->
+                onUpdateBookDates(docKey, resolvedUriString, trackerTargetPdf.name, pageCount, startedAt, finishedAt)
+            },
+            onAddOrUpdateNote = { noteId, pageIdx, type, title, content ->
+                onAddOrUpdateNote(docKey, trackerTargetPdf.name, noteId, pageIdx, type, title, content)
+            },
+            onDeleteNote = { noteId -> onDeleteNote(noteId) },
+            onDismiss = { trackerPdf = null }
+        )
+    }
 }
 
 @Composable
@@ -1021,6 +1142,9 @@ private fun BrowserPdfRow(
     targetUri: Uri,
     docKey: String,
     recentItem: PdfRecentItem?,
+    trackerEntry: BookTrackerEntry? = null,
+    noteCount: Int = 0,
+    showTrackerBadges: Boolean = true,
     subtitlePath: String?,
     dateFormatter: SimpleDateFormat,
     isSelectionMode: Boolean,
@@ -1031,6 +1155,7 @@ private fun BrowserPdfRow(
     onMenuOpen: () -> Unit,
     onMenuAddToRecents: () -> Unit,
     onMenuToggleFavorite: () -> Unit,
+    onMenuTracker: () -> Unit = {},
     onMenuDetails: () -> Unit,
     onMenuCopyPath: () -> Unit,
     onMenuDelete: () -> Unit
@@ -1183,6 +1308,56 @@ private fun BrowserPdfRow(
                         )
                     }
                 }
+
+                val hasStatusBadge = showTrackerBadges && trackerEntry != null && trackerEntry.status != ReadingStatus.NONE
+                val hasRatingBadge = showTrackerBadges && trackerEntry != null && trackerEntry.rating > 0f
+                val hasNoteBadge = showTrackerBadges && noteCount > 0
+                if (hasStatusBadge || hasRatingBadge || hasNoteBadge) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasStatusBadge) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    text = trackerEntry!!.status.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (hasRatingBadge) {
+                            Text(
+                                text = String.format(Locale.US, "★ %.1f", trackerEntry!!.rating),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFFFB300)
+                            )
+                        }
+                        if (hasNoteBadge) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.EditNote,
+                                    contentDescription = "$noteCount notes",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = "$noteCount",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (!isSelectionMode) {
@@ -1229,6 +1404,14 @@ private fun BrowserPdfRow(
                             onClick = {
                                 showMenu = false
                                 onMenuToggleFavorite()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Reading Status & Tracker") },
+                            leadingIcon = { Icon(Icons.Default.Insights, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                onMenuTracker()
                             }
                         )
                         DropdownMenuItem(

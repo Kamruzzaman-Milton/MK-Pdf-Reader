@@ -28,6 +28,12 @@ import com.example.data.settings.ReaderOrientation
 import com.example.data.settings.ReadingStats
 import com.example.data.settings.RenderSharpness
 import com.example.data.settings.SettingsRepository
+import com.example.data.tracker.BookNote
+import com.example.data.tracker.BookNoteType
+import com.example.data.tracker.BookTrackerEntry
+import com.example.data.tracker.ReadingStatus
+import com.example.data.tracker.TodayGoalSummary
+import com.example.data.tracker.TrackerRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,11 +43,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 data class PdfReaderUiState(
     val isLoading: Boolean = true,
@@ -60,6 +68,8 @@ data class PdfReaderUiState(
     val showBookmarksSheet: Boolean = false,
     val showIndexSheet: Boolean = false,
     val showPageOverview: Boolean = false,
+    val showQuickNoteDialog: Boolean = false,
+    val showBookTrackerSheet: Boolean = false,
     val isAutoScrolling: Boolean = false,
     val isScreenWakeActive: Boolean = true,
     val currentOrientation: ReaderOrientation = ReaderOrientation.PORTRAIT,
@@ -90,10 +100,43 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private val settingsRepository: SettingsRepository = SettingsRepository.getInstance(application)
+    private val trackerRepository: TrackerRepository = TrackerRepository.getInstance(application)
     val appSettings: StateFlow<AppSettings> = settingsRepository.settings
+    val todaySummary: StateFlow<TodayGoalSummary> = trackerRepository.todaySummary
+    val newlyUnlockedAchievement = trackerRepository.newlyUnlockedAchievement
 
     private val _uiState = MutableStateFlow(PdfReaderUiState())
     val uiState: StateFlow<PdfReaderUiState> = _uiState.asStateFlow()
+
+    private val _currentDocKey = MutableStateFlow<String?>(null)
+
+    val currentBookTrackerEntry: StateFlow<BookTrackerEntry?> = combine(
+        _currentDocKey,
+        trackerRepository.books
+    ) { docKey, booksMap ->
+        docKey?.let { booksMap[it] }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = null
+    )
+
+    val currentBookNotes: StateFlow<List<BookNote>> = combine(
+        _currentDocKey,
+        trackerRepository.notes
+    ) { docKey, allNotes ->
+        if (docKey == null) emptyList() else allNotes.filter { it.docKey == docKey }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _shouldShowFinishPrompt = MutableStateFlow(false)
+    val shouldShowFinishPrompt: StateFlow<Boolean> = _shouldShowFinishPrompt.asStateFlow()
+
+    @Volatile
+    private var hasDismissedFinishPromptForDoc: Boolean = false
 
     val navCommands = MutableSharedFlow<Int>(extraBufferCapacity = 8)
 
@@ -104,6 +147,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     private var bookmarksJob: Job? = null
     private var outlineJob: Job? = null
     private var readingTickerJob: Job? = null
+    private var pageDwellJob: Job? = null
 
     @Volatile
     private var isReaderForeground: Boolean = true
@@ -127,11 +171,16 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         currentLoadedUri?.let { loadPdf(it) }
     }
 
-    fun loadPdf(uri: Uri, isSample: Boolean = false) {
+    fun loadPdf(uri: Uri, isSample: Boolean = false, initialPageOverride: Int? = null) {
         currentLoadedUri = uri
+        _currentDocKey.value = PdfDocumentStorage.getDocumentKey(uri)
+        hasDismissedFinishPromptForDoc = false
+        _shouldShowFinishPrompt.value = false
         PdfOutlineParser.activeDocumentUri = uri.toString()
         outlineJob?.cancel()
         outlineJob = null
+        pageDwellJob?.cancel()
+        pageDwellJob = null
 
         viewModelScope.launch {
             _uiState.update {
@@ -225,7 +274,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
             val docInfo = repository.resolveDocumentInfo(uri, pageCount, isSample)
             val recentRecord = repository.getRecentByUri(uri.toString())
 
-            val initialPage = recentRecord?.lastReadPage?.coerceIn(0, (pageCount - 1).coerceAtLeast(0)) ?: 0
+            val initialPage = (initialPageOverride ?: recentRecord?.lastReadPage ?: 0)
+                .coerceIn(0, (pageCount - 1).coerceAtLeast(0))
             initialPageDeferred.complete(initialPage)
             val initialMode = recentRecord?.readingMode?.let {
                 try {
@@ -292,6 +342,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
             // Start 10-second reading time tracker (off main thread)
             lastUserActivityMs = System.currentTimeMillis()
             val docKey = PdfDocumentStorage.getDocumentKey(uri)
+            _currentDocKey.value = docKey
+            startPageDwellTracking(initialPage)
             readingTickerJob?.cancel()
             readingTickerJob = viewModelScope.launch(Dispatchers.IO) {
                 while (isActive) {
@@ -299,6 +351,12 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                     val idleMs = System.currentTimeMillis() - lastUserActivityMs
                     if (isReaderForeground && idleMs < 3 * 60 * 1000L) {
                         ReadingStats.addTime(getApplication(), docKey, 10_000L)
+                        trackerRepository.recordReadingTime(
+                            uri = uri,
+                            fileName = docInfo.fileName,
+                            pageCount = pageCount,
+                            deltaMs = 10_000L
+                        )
                     }
                 }
             }
@@ -366,6 +424,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
             saveReadingProgress(clamped)
             recordUserActivity()
             triggerPrefetch(clamped)
+            startPageDwellTracking(clamped)
         }
     }
 
@@ -404,6 +463,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         saveReadingProgress(target0Indexed)
         recordUserActivity()
         triggerPrefetch(target0Indexed)
+        startPageDwellTracking(target0Indexed)
     }
 
     fun toggleReadingMode() {
@@ -534,6 +594,180 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         recordUserActivity()
+    }
+
+    fun showQuickNoteDialog(show: Boolean) {
+        _uiState.update {
+            it.copy(
+                showQuickNoteDialog = show,
+                isAutoScrolling = if (show) false else it.isAutoScrolling
+            )
+        }
+        recordUserActivity()
+    }
+
+    fun showBookTrackerSheet(show: Boolean) {
+        _uiState.update {
+            it.copy(
+                showBookTrackerSheet = show,
+                isAutoScrolling = if (show) false else it.isAutoScrolling
+            )
+        }
+        recordUserActivity()
+    }
+
+    fun dismissFinishPrompt() {
+        hasDismissedFinishPromptForDoc = true
+        _shouldShowFinishPrompt.value = false
+    }
+
+    fun saveQuickNote(
+        pageIndex: Int?,
+        noteType: BookNoteType,
+        title: String,
+        content: String,
+        existingNoteId: String? = null
+    ) {
+        val doc = _uiState.value.documentInfo ?: return
+        val docKey = PdfDocumentStorage.getDocumentKey(doc.uri)
+        val trimmedContent = content.trim()
+        if (trimmedContent.isEmpty()) return
+        viewModelScope.launch {
+            trackerRepository.addOrUpdateNote(
+                BookNote(
+                    id = existingNoteId ?: UUID.randomUUID().toString(),
+                    docKey = docKey,
+                    fileName = doc.fileName,
+                    pageIndex = pageIndex,
+                    noteType = noteType,
+                    title = title,
+                    content = trimmedContent
+                )
+            )
+            _uiState.update {
+                it.copy(
+                    hudFeedbackMessage = "${noteType.displayName} saved"
+                )
+            }
+        }
+        recordUserActivity()
+    }
+
+    fun deleteBookNote(noteId: String) {
+        viewModelScope.launch {
+            trackerRepository.deleteNote(noteId)
+        }
+        recordUserActivity()
+    }
+
+    fun updateBookStatus(status: ReadingStatus) {
+        val doc = _uiState.value.documentInfo ?: return
+        val total = _uiState.value.totalPages
+        viewModelScope.launch {
+            trackerRepository.setBookStatus(doc.uri, doc.fileName, total, status)
+        }
+        recordUserActivity()
+    }
+
+    fun updateBookRatingAndReview(rating: Float, reviewComment: String) {
+        val doc = _uiState.value.documentInfo ?: return
+        val docKey = PdfDocumentStorage.getDocumentKey(doc.uri)
+        val total = _uiState.value.totalPages
+        viewModelScope.launch {
+            trackerRepository.setBookRatingAndReview(
+                docKey = docKey,
+                uriString = doc.uri.toString(),
+                fileName = doc.fileName,
+                pageCount = total,
+                rating = rating,
+                reviewComment = reviewComment
+            )
+        }
+        recordUserActivity()
+    }
+
+    fun updateBookDates(startedAt: Long?, finishedAt: Long?) {
+        val doc = _uiState.value.documentInfo ?: return
+        val docKey = PdfDocumentStorage.getDocumentKey(doc.uri)
+        val total = _uiState.value.totalPages
+        viewModelScope.launch {
+            trackerRepository.updateBookDates(
+                docKey = docKey,
+                startedAt = startedAt,
+                finishedAt = finishedAt,
+                uriString = doc.uri.toString(),
+                fileName = doc.fileName,
+                pageCount = total
+            )
+        }
+        recordUserActivity()
+    }
+
+    fun completeBookFromPrompt(
+        markFinished: Boolean,
+        rating: Float,
+        reviewComment: String
+    ) {
+        val doc = _uiState.value.documentInfo ?: return
+        val docKey = PdfDocumentStorage.getDocumentKey(doc.uri)
+        val total = _uiState.value.totalPages
+        hasDismissedFinishPromptForDoc = true
+        _shouldShowFinishPrompt.value = false
+        viewModelScope.launch {
+            if (markFinished) {
+                trackerRepository.setBookStatus(doc.uri, doc.fileName, total, ReadingStatus.FINISHED)
+            }
+            if (rating > 0f || reviewComment.isNotBlank()) {
+                trackerRepository.setBookRatingAndReview(
+                    docKey = docKey,
+                    uriString = doc.uri.toString(),
+                    fileName = doc.fileName,
+                    pageCount = total,
+                    rating = rating,
+                    reviewComment = reviewComment
+                )
+            }
+            if (markFinished) {
+                _uiState.update { it.copy(hudFeedbackMessage = "Book marked as Finished!") }
+            }
+        }
+        recordUserActivity()
+    }
+
+    private fun startPageDwellTracking(pageIndex: Int) {
+        pageDwellJob?.cancel()
+        val doc = _uiState.value.documentInfo ?: return
+        val totalPages = _uiState.value.totalPages
+        if (totalPages <= 0) return
+
+        pageDwellJob = viewModelScope.launch(Dispatchers.Default) {
+            val requiredMs = appSettings.value.pageDwellSeconds.coerceIn(1, 15) * 1000L
+            var activeMs = 0L
+            while (isActive && activeMs < requiredMs) {
+                delay(500L)
+                val idleMs = System.currentTimeMillis() - lastUserActivityMs
+                if (isReaderForeground && idleMs < 3 * 60 * 1000L) {
+                    activeMs += 500L
+                }
+            }
+            if (!isActive) return@launch
+            val updatedEntry = trackerRepository.recordUniquePageRead(
+                uri = doc.uri,
+                fileName = doc.fileName,
+                pageCount = totalPages,
+                pageIndex = pageIndex
+            )
+            val finishThreshold = appSettings.value.autoPromptFinishPercent
+            if (finishThreshold > 0 &&
+                updatedEntry.status != ReadingStatus.FINISHED &&
+                !hasDismissedFinishPromptForDoc
+            ) {
+                val pct = ((pageIndex + 1).toFloat() / totalPages.toFloat()) * 100f
+                if (pct >= finishThreshold) {
+                    _shouldShowFinishPrompt.value = true
+                }
+            }
+        }
     }
 
     fun toggleIndexItemExpansion(id: String) {
@@ -859,11 +1093,16 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         PdfOutlineParser.activeDocumentUri = null
         readingTickerJob?.cancel()
         readingTickerJob = null
+        pageDwellJob?.cancel()
+        pageDwellJob = null
+        _shouldShowFinishPrompt.value = false
         _uiState.update {
             it.copy(
                 isAutoScrolling = false,
                 brightnessLevel = -1f,
-                extraDimLevel = 0f
+                extraDimLevel = 0f,
+                showQuickNoteDialog = false,
+                showBookTrackerSheet = false
             )
         }
         try {
@@ -883,6 +1122,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         recordClose()
         super.onCleared()
         readingTickerJob?.cancel()
+        pageDwellJob?.cancel()
         outlineJob?.cancel()
         bookmarksJob?.cancel()
         keepAwakeJob?.cancel()

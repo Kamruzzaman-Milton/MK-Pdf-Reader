@@ -12,10 +12,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,9 +62,11 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -152,10 +156,16 @@ import com.example.data.pdf.PdfDocumentStorage
 import com.example.data.settings.AppAccent
 import com.example.data.settings.AppSettings
 import com.example.data.settings.AppThemeMode
+import com.example.data.settings.DailyGoalMode
 import com.example.data.settings.LibraryFilter
 import com.example.data.settings.LibrarySort
 import com.example.data.settings.ReadingStats
 import com.example.data.settings.RecentViewMode
+import com.example.data.tracker.BookEtaInfo
+import com.example.data.tracker.BookTrackerEntry
+import com.example.data.tracker.ReadingStatus
+import com.example.data.tracker.TodayGoalSummary
+import com.example.ui.tracker.BookTrackerDetailSheet
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -170,6 +180,10 @@ fun HomeScreen(
     libraryScanState: ScanState = ScanState.Idle,
     onOpenLibraryFolder: (String) -> Unit = {},
     onOpenLibrarySettings: () -> Unit = {},
+    onOpenTracker: () -> Unit = {},
+    onOpenTrackerSettings: () -> Unit = {},
+    requestOpenSettingsSheet: Boolean = false,
+    onOpenSettingsSheetHandled: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val recentPdfs by viewModel.recentPdfs.collectAsStateWithLifecycle()
@@ -179,6 +193,10 @@ fun HomeScreen(
     val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
     val isGeneratingSample by viewModel.isGeneratingSample.collectAsStateWithLifecycle()
+    val todaySummary by viewModel.todaySummary.collectAsStateWithLifecycle()
+    val trackerBooks by viewModel.trackerBooks.collectAsStateWithLifecycle()
+    val allBookNotes by viewModel.allBookNotes.collectAsStateWithLifecycle()
+    val noteCountsByDocKey by viewModel.noteCountsByDocKey.collectAsStateWithLifecycle()
 
     var showMoreMenu by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -189,6 +207,8 @@ fun HomeScreen(
     var backupResultMessage by remember { mutableStateOf<String?>(null) }
     var isSearchActive by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var showGoalEditDialog by remember { mutableStateOf(false) }
+    var selectedTrackerItem by remember { mutableStateOf<PdfRecentItem?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
 
     val context = LocalContext.current
@@ -289,6 +309,13 @@ fun HomeScreen(
 
     LaunchedEffect(isSearchActive, searchQuery) {
         viewModel.setHomeSearchQuery(if (isSearchActive) searchQuery else "")
+    }
+
+    LaunchedEffect(requestOpenSettingsSheet) {
+        if (requestOpenSettingsSheet) {
+            showSettingsSheet = true
+            onOpenSettingsSheetHandled()
+        }
     }
 
     BackHandler(enabled = isSearchActive) {
@@ -399,6 +426,18 @@ fun HomeScreen(
                         }
                     },
                     actions = {
+                        // Reading Tracker Hub button
+                        IconButton(
+                            onClick = onOpenTracker,
+                            modifier = Modifier.testTag("home_tracker_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Insights,
+                                contentDescription = "Reading Tracker",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
                         // Quick Toggle between Grid and List view
                         IconButton(
                             onClick = { viewModel.toggleRecentViewMode() },
@@ -540,9 +579,23 @@ fun HomeScreen(
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             ContinueReadingSection(
                                 item = latestPdf,
-                                todayMs = todayMs,
-                                streakDays = streakDays,
                                 onResume = { onOpenItem(latestPdf) }
+                            )
+                        }
+                    }
+
+                    if (!isSearchActive && appSettings.showHomeGoalWidget) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            val motivationLine = remember(todaySummary, appSettings) {
+                                buildHomeMotivationLine(todaySummary)
+                            }
+                            HomeGoalWidget(
+                                summary = todaySummary,
+                                settings = appSettings,
+                                onClickWidget = onOpenTracker,
+                                onCycleGoalMode = { viewModel.cycleDailyGoalMode() },
+                                onEditGoals = { showGoalEditDialog = true },
+                                motivationSubtitle = motivationLine
                             )
                         }
                     }
@@ -594,13 +647,27 @@ fun HomeScreen(
                             items = filteredPdfs,
                             key = { it.uriString }
                         ) { item ->
-                            val isFav = remember(item.uriString, appSettings.favoriteKeys) {
-                                PdfDocumentStorage.getDocumentKey(Uri.parse(item.uriString)) in appSettings.favoriteKeys
+                            val docKey = remember(item.uriString) {
+                                PdfDocumentStorage.getDocumentKey(Uri.parse(item.uriString))
+                            }
+                            val isFav = remember(docKey, appSettings.favoriteKeys) {
+                                docKey in appSettings.favoriteKeys
+                            }
+                            val entry = trackerBooks[docKey]
+                            val noteCount = noteCountsByDocKey[docKey] ?: 0
+                            val etaInfo = remember(item, entry, todaySummary.pagesPerHour) {
+                                viewModel.computeEta(item, entry)
                             }
                             RecentPdfGridCard(
                                 item = item,
                                 isFavorite = isFav,
+                                trackerEntry = entry,
+                                noteCount = noteCount,
+                                etaInfo = etaInfo,
+                                showBadges = appSettings.showTrackerBadgesOnCards,
+                                showEta = appSettings.showEtaOnCards,
                                 onClick = { onOpenItem(item) },
+                                onLongClick = { selectedTrackerItem = item },
                                 onToggleFavorite = { viewModel.toggleFavorite(item) },
                                 onDelete = { viewModel.removeRecent(item.pdf_path) }
                             )
@@ -667,9 +734,23 @@ fun HomeScreen(
                         item {
                             ContinueReadingSection(
                                 item = latestPdf,
-                                todayMs = todayMs,
-                                streakDays = streakDays,
                                 onResume = { onOpenItem(latestPdf) }
+                            )
+                        }
+                    }
+
+                    if (!isSearchActive && appSettings.showHomeGoalWidget) {
+                        item {
+                            val motivationLine = remember(todaySummary, appSettings) {
+                                buildHomeMotivationLine(todaySummary)
+                            }
+                            HomeGoalWidget(
+                                summary = todaySummary,
+                                settings = appSettings,
+                                onClickWidget = onOpenTracker,
+                                onCycleGoalMode = { viewModel.cycleDailyGoalMode() },
+                                onEditGoals = { showGoalEditDialog = true },
+                                motivationSubtitle = motivationLine
                             )
                         }
                     }
@@ -721,13 +802,27 @@ fun HomeScreen(
                             items = filteredPdfs,
                             key = { it.uriString }
                         ) { item ->
-                            val isFav = remember(item.uriString, appSettings.favoriteKeys) {
-                                PdfDocumentStorage.getDocumentKey(Uri.parse(item.uriString)) in appSettings.favoriteKeys
+                            val docKey = remember(item.uriString) {
+                                PdfDocumentStorage.getDocumentKey(Uri.parse(item.uriString))
+                            }
+                            val isFav = remember(docKey, appSettings.favoriteKeys) {
+                                docKey in appSettings.favoriteKeys
+                            }
+                            val entry = trackerBooks[docKey]
+                            val noteCount = noteCountsByDocKey[docKey] ?: 0
+                            val etaInfo = remember(item, entry, todaySummary.pagesPerHour) {
+                                viewModel.computeEta(item, entry)
                             }
                             RecentPdfCard(
                                 item = item,
                                 isFavorite = isFav,
+                                trackerEntry = entry,
+                                noteCount = noteCount,
+                                etaInfo = etaInfo,
+                                showBadges = appSettings.showTrackerBadgesOnCards,
+                                showEta = appSettings.showEtaOnCards,
                                 onClick = { onOpenItem(item) },
+                                onLongClick = { selectedTrackerItem = item },
                                 onToggleFavorite = { viewModel.toggleFavorite(item) },
                                 onDelete = { viewModel.removeRecent(item.pdf_path) }
                             )
@@ -830,6 +925,10 @@ fun HomeScreen(
             onOpenLibraryFolders = {
                 showSettingsSheet = false
                 onOpenLibrarySettings()
+            },
+            onOpenTrackerSettings = {
+                showSettingsSheet = false
+                onOpenTrackerSettings()
             },
             onExportBackup = {
                 showSettingsSheet = false
@@ -982,6 +1081,83 @@ fun HomeScreen(
             }
         )
     }
+
+    if (showGoalEditDialog) {
+        QuickGoalEditDialog(
+            settings = appSettings,
+            onDismiss = { showGoalEditDialog = false },
+            onSave = { mode, pagesTarget, minutesTarget, yearlyTarget, widgetStyle ->
+                viewModel.updateGoalConfig(mode, pagesTarget, minutesTarget, yearlyTarget, widgetStyle)
+            }
+        )
+    }
+
+    val trackerTarget = selectedTrackerItem
+    if (trackerTarget != null) {
+        val docKey = remember(trackerTarget.uriString) {
+            PdfDocumentStorage.getDocumentKey(Uri.parse(trackerTarget.uriString))
+        }
+        val entry = trackerBooks[docKey]
+        val bookNotes = remember(allBookNotes, docKey) {
+            allBookNotes.filter { it.docKey == docKey }
+        }
+        val etaInfo = remember(trackerTarget, entry, todaySummary.pagesPerHour) {
+            viewModel.computeEta(trackerTarget, entry)
+        }
+        BookTrackerDetailSheet(
+            docKey = docKey,
+            uriString = trackerTarget.uriString,
+            fileName = trackerTarget.fileName,
+            pageCount = trackerTarget.pageCount,
+            lastReadPage = trackerTarget.lastReadPage,
+            thumbnailPath = trackerTarget.thumbnailPath,
+            trackerEntry = entry,
+            notes = bookNotes,
+            etaInfo = etaInfo,
+            onSetStatus = { status ->
+                viewModel.setBookStatus(
+                    docKey = docKey,
+                    uriString = trackerTarget.uriString,
+                    fileName = trackerTarget.fileName,
+                    pageCount = trackerTarget.pageCount,
+                    status = status
+                )
+            },
+            onSaveRatingAndReview = { rating, review ->
+                viewModel.setBookRatingAndReview(
+                    docKey = docKey,
+                    uriString = trackerTarget.uriString,
+                    fileName = trackerTarget.fileName,
+                    pageCount = trackerTarget.pageCount,
+                    rating = rating,
+                    reviewComment = review
+                )
+            },
+            onUpdateDates = { startedAt, finishedAt ->
+                viewModel.updateBookDates(
+                    docKey = docKey,
+                    uriString = trackerTarget.uriString,
+                    fileName = trackerTarget.fileName,
+                    pageCount = trackerTarget.pageCount,
+                    startedAt = startedAt,
+                    finishedAt = finishedAt
+                )
+            },
+            onAddOrUpdateNote = { noteId, pageIdx, type, title, content ->
+                viewModel.addOrUpdateBookNote(
+                    docKey = docKey,
+                    fileName = trackerTarget.fileName,
+                    noteId = noteId,
+                    pageIndex = pageIdx,
+                    noteType = type,
+                    title = title,
+                    content = content
+                )
+            },
+            onDeleteNote = { noteId -> viewModel.deleteBookNote(noteId) },
+            onDismiss = { selectedTrackerItem = null }
+        )
+    }
 }
 
 @Composable
@@ -1069,8 +1245,6 @@ private fun RecentHeaderRow(
 @Composable
 private fun ContinueReadingSection(
     item: PdfRecentItem,
-    todayMs: Long,
-    streakDays: Int,
     onResume: () -> Unit
 ) {
     val total = item.pageCount
@@ -1163,16 +1337,6 @@ private fun ContinueReadingSection(
                 }
             }
         }
-
-        val todayMinutes = (todayMs / 60_000L).toInt()
-        if (todayMinutes > 0 || streakDays > 0) {
-            Text(
-                text = "Today $todayMinutes min • $streakDays-day streak",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp, start = 4.dp)
-            )
-        }
     }
 }
 
@@ -1248,14 +1412,31 @@ private fun LibraryFilterSortRow(
 }
 
 @Composable
-internal fun PdfCoverThumbnail(
+fun PdfCoverThumbnail(
     item: PdfRecentItem,
     showTitleOnFallback: Boolean,
     iconSize: androidx.compose.ui.unit.Dp,
     spineWidth: androidx.compose.ui.unit.Dp = 6.dp
 ) {
-    val thumbnailBitmap = remember(item.thumbnailPath) {
-        item.thumbnailPath?.let { path ->
+    PdfCoverThumbnail(
+        thumbnailPath = item.thumbnailPath,
+        fileName = item.fileName,
+        showTitleOnFallback = showTitleOnFallback,
+        iconSize = iconSize,
+        spineWidth = spineWidth
+    )
+}
+
+@Composable
+fun PdfCoverThumbnail(
+    thumbnailPath: String?,
+    fileName: String,
+    showTitleOnFallback: Boolean,
+    iconSize: androidx.compose.ui.unit.Dp,
+    spineWidth: androidx.compose.ui.unit.Dp = 6.dp
+) {
+    val thumbnailBitmap = remember(thumbnailPath) {
+        thumbnailPath?.let { path ->
             val file = File(path)
             if (file.exists()) {
                 try {
@@ -1271,7 +1452,7 @@ internal fun PdfCoverThumbnail(
         if (thumbnailBitmap != null) {
             Image(
                 bitmap = thumbnailBitmap.asImageBitmap(),
-                contentDescription = "Cover of ${item.fileName}",
+                contentDescription = "Cover of $fileName",
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop
             )
@@ -1302,7 +1483,7 @@ internal fun PdfCoverThumbnail(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = item.fileName,
+                            text = fileName,
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold,
                             maxLines = 2,
@@ -1342,11 +1523,18 @@ internal fun PdfCoverThumbnail(
 /**
  * Large Book Cover Card for GRID VIEW (Book shelf / Cover gallery layout)
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RecentPdfGridCard(
     item: PdfRecentItem,
     isFavorite: Boolean,
+    trackerEntry: BookTrackerEntry? = null,
+    noteCount: Int = 0,
+    etaInfo: BookEtaInfo? = null,
+    showBadges: Boolean = true,
+    showEta: Boolean = true,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1358,7 +1546,11 @@ private fun RecentPdfGridCard(
         modifier = Modifier
             .fillMaxWidth()
             .shadow(3.dp, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .testTag("recent_pdf_grid_card_${item.uriString.hashCode()}"),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
@@ -1395,6 +1587,75 @@ private fun RecentPdfGridCard(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
                         )
+                    }
+                }
+
+                // Tracker status / rating / note badge overlay at top-left of cover
+                val hasStatusBadge = showBadges && trackerEntry != null && trackerEntry.status != ReadingStatus.NONE
+                val hasRatingBadge = showBadges && trackerEntry != null && trackerEntry.rating > 0f
+                val hasNoteBadge = showBadges && noteCount > 0
+                if (hasStatusBadge || hasRatingBadge || hasNoteBadge) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasStatusBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xCC000000))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = trackerEntry!!.status.shortLabel,
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        if (hasRatingBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xCC000000))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "★%.1f", trackerEntry!!.rating),
+                                    color = Color(0xFFFFD54F),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        if (hasNoteBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xCC000000))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.EditNote,
+                                        contentDescription = "$noteCount notes",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Text(
+                                        text = "$noteCount",
+                                        color = Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1438,7 +1699,16 @@ private fun RecentPdfGridCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (item.fileSize > 0) {
+                        val etaText = if (showEta) etaInfo?.formatCompact()?.takeIf { it.isNotBlank() } else null
+                        if (etaText != null) {
+                            Text(
+                                text = etaText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else if (item.fileSize > 0) {
                             Text(
                                 text = formatFileSize(item.fileSize),
                                 style = MaterialTheme.typography.labelSmall,
@@ -1485,11 +1755,18 @@ private fun RecentPdfGridCard(
 /**
  * Large Book Cover Card for LIST VIEW (Clean row layout with enlarged cover)
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RecentPdfCard(
     item: PdfRecentItem,
     isFavorite: Boolean,
+    trackerEntry: BookTrackerEntry? = null,
+    noteCount: Int = 0,
+    etaInfo: BookEtaInfo? = null,
+    showBadges: Boolean = true,
+    showEta: Boolean = true,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1501,7 +1778,11 @@ private fun RecentPdfCard(
         modifier = Modifier
             .fillMaxWidth()
             .shadow(2.dp, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .testTag("recent_pdf_card_${item.uriString.hashCode()}"),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
@@ -1580,12 +1861,69 @@ private fun RecentPdfCard(
                     )
                 }
 
-                if (item.fileSize > 0) {
+                val etaText = if (showEta) etaInfo?.formatCompact()?.takeIf { it.isNotBlank() } else null
+                val metaParts = buildList {
+                    if (item.fileSize > 0) add(formatFileSize(item.fileSize))
+                    if (etaText != null) add(etaText)
+                }
+                if (metaParts.isNotEmpty()) {
                     Text(
-                        text = formatFileSize(item.fileSize),
+                        text = metaParts.joinToString(" • "),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (etaText != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                val hasStatusBadge = showBadges && trackerEntry != null && trackerEntry.status != ReadingStatus.NONE
+                val hasRatingBadge = showBadges && trackerEntry != null && trackerEntry.rating > 0f
+                val hasNoteBadge = showBadges && noteCount > 0
+                if (hasStatusBadge || hasRatingBadge || hasNoteBadge) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasStatusBadge) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    text = trackerEntry!!.status.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (hasRatingBadge) {
+                            Text(
+                                text = String.format(Locale.US, "★ %.1f", trackerEntry!!.rating),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFFFB300)
+                            )
+                        }
+                        if (hasNoteBadge) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.EditNote,
+                                    contentDescription = "$noteCount notes",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = "$noteCount",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -1644,6 +1982,7 @@ private fun HomeSettingsSheet(
     onSelectTheme: (AppThemeMode) -> Unit,
     onSelectAccent: (AppAccent) -> Unit,
     onOpenLibraryFolders: () -> Unit = {},
+    onOpenTrackerSettings: () -> Unit = {},
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
     onClearLibThumbnailCache: () -> Unit = {},
@@ -1808,6 +2147,63 @@ private fun HomeSettingsSheet(
                 selectedAccent = currentSettings.appAccent,
                 onSelectAccent = onSelectAccent
             )
+
+            Spacer(modifier = Modifier.height(24.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // ==================== READING TRACKER & GOALS ====================
+            Text(
+                text = "READING TRACKER & GOALS",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenTrackerSettings)
+                    .testTag("home_settings_tracker_row"),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Insights,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Reading Tracker & Goals",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Daily targets, streak freezes, widget & chart options",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(24.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -2718,3 +3114,19 @@ private fun HomeLibrarySearchRow(
         }
     }
 }
+
+private fun buildHomeMotivationLine(summary: TodayGoalSummary): String {
+    val eval = summary.evaluation
+    if (eval.isGoalMet) {
+        return "Daily goal met — ${summary.currentStreak}-day streak strong!"
+    }
+    val pagesLeft = (eval.pagesTarget - eval.pagesRead).coerceAtLeast(0)
+    val minsLeft = (eval.minutesTarget - eval.minutesRead).coerceAtLeast(0)
+    return when (eval.mode) {
+        DailyGoalMode.PAGES_ONLY -> "$pagesLeft more pages to hit today's goal"
+        DailyGoalMode.TIME_ONLY -> "$minsLeft more min to hit today's goal"
+        DailyGoalMode.EITHER -> "$pagesLeft pages or $minsLeft min left for today's goal"
+        DailyGoalMode.BOTH -> "$pagesLeft pages & $minsLeft min left for both targets"
+    }
+}
+

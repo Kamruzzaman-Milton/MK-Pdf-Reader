@@ -29,6 +29,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -41,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Surface
@@ -79,6 +82,9 @@ fun BookmarksSheet(
     onRenameBookmark: (PdfBookmarkEntity, String) -> Unit = { _, _ -> },
     onToggleCurrentPageBookmark: () -> Unit,
     isCurrentPageBookmarked: Boolean,
+    notesCount: Int = 0,
+    onAddQuickNote: (() -> Unit)? = null,
+    onOpenBookTracker: (() -> Unit)? = null,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 ) {
     val dateFormat = SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault())
@@ -201,6 +207,60 @@ fun BookmarksSheet(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(if (isCurrentPageBookmarked) "Bookmarked" else "Add Bookmark")
+                    }
+                }
+            }
+
+            if (onAddQuickNote != null || onOpenBookTracker != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (onAddQuickNote != null) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onAddQuickNote()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .testTag("bookmarks_sheet_add_note_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.EditNote,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Add Page Note", fontSize = 13.sp)
+                        }
+                    }
+                    if (onOpenBookTracker != null) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenBookTracker()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .testTag("bookmarks_sheet_open_tracker_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Insights,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (notesCount > 0) "Tracker ($notesCount)" else "Book Tracker",
+                                fontSize = 13.sp
+                            )
+                        }
                     }
                 }
             }

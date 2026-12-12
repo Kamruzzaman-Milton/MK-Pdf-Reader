@@ -14,6 +14,12 @@ import com.example.data.library.LibraryStorage
 import com.example.data.pdf.PdfDirectoryStorage
 import com.example.data.repository.PdfRepository
 import com.example.data.settings.SettingsRepository
+import com.example.data.tracker.BookNote
+import com.example.data.tracker.BookTrackerEntry
+import com.example.data.tracker.DailyReadingLog
+import com.example.data.tracker.TrackerAchievement
+import com.example.data.tracker.TrackerRepository
+import com.example.data.tracker.TrackerStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -36,14 +42,20 @@ data class BackupExportSummary(
     val recentsCount: Int,
     val bookmarksCount: Int,
     val libraryRootsCount: Int,
-    val thumbnailsCount: Int
+    val thumbnailsCount: Int,
+    val trackerBooksCount: Int = 0,
+    val trackerNotesCount: Int = 0,
+    val trackerLogsCount: Int = 0
 )
 
 data class BackupImportSummary(
     val recentsRestored: Int,
     val bookmarksRestored: Int,
     val rootsRestored: Int,
-    val thumbnailsRestored: Int
+    val thumbnailsRestored: Int,
+    val trackerBooksRestored: Int = 0,
+    val trackerNotesRestored: Int = 0,
+    val trackerLogsRestored: Int = 0
 )
 
 object BackupManager {
@@ -64,7 +76,7 @@ object BackupManager {
 
     suspend fun computeStorageUsedBytes(context: Context): Long = withContext(Dispatchers.IO) {
         val filesDir = context.applicationContext.filesDir
-        val folders = listOf("thumbs", "lib_thumbs", "toc_cache", "pdf_directories", "library")
+        val folders = listOf("thumbs", "lib_thumbs", "toc_cache", "pdf_directories", "library", "tracker")
         var total = 0L
         for (name in folders) {
             total += dirSize(File(filesDir, name))
@@ -116,6 +128,16 @@ object BackupManager {
                 emptyList()
             }
 
+            val trackerDir = TrackerStorage.getTrackerDir(appContext)
+            val trackerBooksFile = File(trackerDir, "tracker_books.json")
+            val trackerNotesFile = File(trackerDir, "tracker_notes.json")
+            val trackerLogsFile = File(trackerDir, "tracker_daily_logs.json")
+            val trackerAchievementsFile = File(trackerDir, "tracker_achievements.json")
+
+            val trackerBooksCount = TrackerStorage.loadBooks(appContext).size
+            val trackerNotesCount = TrackerStorage.loadNotes(appContext).size
+            val trackerLogsCount = TrackerStorage.loadDailyLogs(appContext).size
+
             val recentsEntryCount = recentFiles.count { it.name.startsWith("dir_") }
 
             val rawOut = appContext.contentResolver.openOutputStream(destUri)
@@ -134,6 +156,9 @@ object BackupManager {
                             put("bookmarks", bookmarks.size)
                             put("libraryRoots", roots.size)
                             put("thumbnails", thumbFiles.size)
+                            put("trackerBooks", trackerBooksCount)
+                            put("trackerNotes", trackerNotesCount)
+                            put("trackerDailyLogs", trackerLogsCount)
                         }
                     )
                 }
@@ -179,6 +204,28 @@ object BackupManager {
                 for (tf in thumbFiles) {
                     writeFileZipEntry(zos, "thumbs/${tf.name}", tf)
                 }
+
+                // 8. tracker/*.json
+                if (trackerBooksFile.exists() && trackerBooksFile.isFile) {
+                    writeFileZipEntry(zos, "tracker/tracker_books.json", trackerBooksFile)
+                } else {
+                    writeTextZipEntry(zos, "tracker/tracker_books.json", "[]")
+                }
+                if (trackerNotesFile.exists() && trackerNotesFile.isFile) {
+                    writeFileZipEntry(zos, "tracker/tracker_notes.json", trackerNotesFile)
+                } else {
+                    writeTextZipEntry(zos, "tracker/tracker_notes.json", "[]")
+                }
+                if (trackerLogsFile.exists() && trackerLogsFile.isFile) {
+                    writeFileZipEntry(zos, "tracker/tracker_daily_logs.json", trackerLogsFile)
+                } else {
+                    writeTextZipEntry(zos, "tracker/tracker_daily_logs.json", "[]")
+                }
+                if (trackerAchievementsFile.exists() && trackerAchievementsFile.isFile) {
+                    writeFileZipEntry(zos, "tracker/tracker_achievements.json", trackerAchievementsFile)
+                } else {
+                    writeTextZipEntry(zos, "tracker/tracker_achievements.json", "[]")
+                }
             }
 
             Result.success(
@@ -186,7 +233,10 @@ object BackupManager {
                     recentsCount = recentsEntryCount,
                     bookmarksCount = bookmarks.size,
                     libraryRootsCount = roots.size,
-                    thumbnailsCount = thumbFiles.size
+                    thumbnailsCount = thumbFiles.size,
+                    trackerBooksCount = trackerBooksCount,
+                    trackerNotesCount = trackerNotesCount,
+                    trackerLogsCount = trackerLogsCount
                 )
             )
         } catch (t: Throwable) {
@@ -206,7 +256,11 @@ object BackupManager {
         val roots: List<LibraryRoot>,
         val recents: Map<String, PdfDirectoryStorage.PdfDirectoryEntry>,
         val bookmarks: List<PdfBookmarkEntity>,
-        val thumbnails: Map<String, ByteArray>
+        val thumbnails: Map<String, ByteArray>,
+        val trackerBooks: Map<String, BookTrackerEntry>,
+        val trackerNotes: List<BookNote>,
+        val trackerDailyLogs: Map<Long, DailyReadingLog>,
+        val trackerAchievements: List<TrackerAchievement>
     )
 
     suspend fun importBackup(
@@ -311,18 +365,109 @@ object BackupManager {
             val libraryRepo = LibraryRepository.getInstance(appContext)
             val rootsAdded = libraryRepo.mergeImportedRoots(parsed.roots)
 
+            // Merge tracker data (books by latest updatedAt, notes union by id, logs union/max by epochDay, achievements earliest unlock)
+            var trackerBooksRestored = 0
+            if (parsed.trackerBooks.isNotEmpty()) {
+                val mergedBooks = TrackerStorage.loadBooks(appContext).toMutableMap()
+                for ((docKey, imported) in parsed.trackerBooks) {
+                    val existing = mergedBooks[docKey]
+                    if (existing == null || imported.updatedAt > existing.updatedAt) {
+                        val unionIndices = (existing?.readPageIndices ?: emptySet()) + imported.readPageIndices
+                        val uniqueCount = maxOf(existing?.uniquePagesRead ?: 0, imported.uniquePagesRead, unionIndices.size)
+                        mergedBooks[docKey] = imported.copy(
+                            readPageIndices = unionIndices,
+                            uniquePagesRead = uniqueCount
+                        )
+                        trackerBooksRestored++
+                    }
+                }
+                TrackerStorage.saveBooks(appContext, mergedBooks)
+            }
+
+            var trackerNotesRestored = 0
+            if (parsed.trackerNotes.isNotEmpty()) {
+                val existingNotes = TrackerStorage.loadNotes(appContext).associateBy { it.id }.toMutableMap()
+                for (importedNote in parsed.trackerNotes) {
+                    val existing = existingNotes[importedNote.id]
+                    if (existing == null || importedNote.updatedAt > existing.updatedAt) {
+                        existingNotes[importedNote.id] = importedNote
+                        trackerNotesRestored++
+                    }
+                }
+                TrackerStorage.saveNotes(appContext, existingNotes.values.sortedByDescending { it.updatedAt })
+            }
+
+            var trackerLogsRestored = 0
+            if (parsed.trackerDailyLogs.isNotEmpty()) {
+                val mergedLogs = TrackerStorage.loadDailyLogs(appContext).toMutableMap()
+                for ((epochDay, importedLog) in parsed.trackerDailyLogs) {
+                    val existing = mergedLogs[epochDay]
+                    if (existing == null) {
+                        mergedLogs[epochDay] = importedLog
+                        trackerLogsRestored++
+                    } else {
+                        val unionKeys = existing.uniquePageKeys + importedLog.uniquePageKeys
+                        val mergedPerBookPages = existing.perBookPages.toMutableMap()
+                        for ((k, v) in importedLog.perBookPages) {
+                            mergedPerBookPages[k] = maxOf(mergedPerBookPages[k] ?: 0, v)
+                        }
+                        val mergedPerBookMs = existing.perBookMs.toMutableMap()
+                        for ((k, v) in importedLog.perBookMs) {
+                            mergedPerBookMs[k] = maxOf(mergedPerBookMs[k] ?: 0L, v)
+                        }
+                        mergedLogs[epochDay] = existing.copy(
+                            totalMs = maxOf(existing.totalMs, importedLog.totalMs),
+                            pagesReadCount = maxOf(existing.pagesReadCount, importedLog.pagesReadCount, unionKeys.size),
+                            uniquePageKeys = unionKeys,
+                            perBookPages = mergedPerBookPages,
+                            perBookMs = mergedPerBookMs,
+                            manualPagesAdjustment = maxOf(existing.manualPagesAdjustment, importedLog.manualPagesAdjustment),
+                            manualMinutesAdjustment = maxOf(existing.manualMinutesAdjustment, importedLog.manualMinutesAdjustment),
+                            freezeUsed = existing.freezeUsed || importedLog.freezeUsed
+                        )
+                        trackerLogsRestored++
+                    }
+                }
+                TrackerStorage.saveDailyLogs(appContext, mergedLogs)
+            }
+
+            if (parsed.trackerAchievements.isNotEmpty()) {
+                val mergedAchievements = TrackerStorage.loadAchievements(appContext).associateBy { it.id }.toMutableMap()
+                for (importedAch in parsed.trackerAchievements) {
+                    val existing = mergedAchievements[importedAch.id]
+                    if (existing == null) {
+                        mergedAchievements[importedAch.id] = importedAch
+                    } else {
+                        val earliestUnlock = when {
+                            existing.unlockedAt > 0L && importedAch.unlockedAt > 0L -> minOf(existing.unlockedAt, importedAch.unlockedAt)
+                            existing.unlockedAt > 0L -> existing.unlockedAt
+                            else -> importedAch.unlockedAt
+                        }
+                        mergedAchievements[importedAch.id] = existing.copy(
+                            unlockedAt = earliestUnlock,
+                            progress = maxOf(existing.progress, importedAch.progress)
+                        )
+                    }
+                }
+                TrackerStorage.saveAchievements(appContext, mergedAchievements.values.sortedBy { it.unlockedAt })
+            }
+
             // Reload repositories after import
             val pdfRepo = PdfRepository(appContext, db.pdfRecentDao(), bookmarkDao)
             pdfRepo.syncRecentsOnStartup()
             pdfRepo.reloadRecentsFromDirectory()
             SettingsRepository.getInstance(appContext).reloadFromPrefs()
+            TrackerRepository.getInstance(appContext).reloadFromStorage()
 
             Result.success(
                 BackupImportSummary(
                     recentsRestored = recentsRestored,
                     bookmarksRestored = parsed.bookmarks.size,
                     rootsRestored = rootsAdded,
-                    thumbnailsRestored = thumbsWritten
+                    thumbnailsRestored = thumbsWritten,
+                    trackerBooksRestored = trackerBooksRestored,
+                    trackerNotesRestored = trackerNotesRestored,
+                    trackerLogsRestored = trackerLogsRestored
                 )
             )
         } catch (t: Throwable) {
@@ -343,6 +488,10 @@ object BackupManager {
         val dirEntries = LinkedHashMap<String, PdfDirectoryStorage.PdfDirectoryEntry>()
         val indexFallbackEntries = LinkedHashMap<String, PdfDirectoryStorage.PdfDirectoryEntry>()
         val thumbnails = LinkedHashMap<String, ByteArray>()
+        var trackerBooks: Map<String, BookTrackerEntry> = emptyMap()
+        var trackerNotes: List<BookNote> = emptyList()
+        var trackerDailyLogs: Map<Long, DailyReadingLog> = emptyMap()
+        var trackerAchievements: List<TrackerAchievement> = emptyList()
 
         ZipInputStream(BufferedInputStream(rawIn)).use { zis ->
             while (true) {
@@ -402,6 +551,22 @@ object BackupManager {
                             val docKey = match.groupValues[1]
                             thumbnails[docKey] = readZipEntryBytes(zis, MAX_THUMB_ENTRY_BYTES)
                         }
+                        name == "tracker/tracker_books.json" -> {
+                            val text = readZipEntryText(zis, MAX_JSON_ENTRY_BYTES)
+                            trackerBooks = TrackerStorage.parseBooksJson(text)
+                        }
+                        name == "tracker/tracker_notes.json" -> {
+                            val text = readZipEntryText(zis, MAX_JSON_ENTRY_BYTES)
+                            trackerNotes = TrackerStorage.parseNotesJson(text)
+                        }
+                        name == "tracker/tracker_daily_logs.json" -> {
+                            val text = readZipEntryText(zis, MAX_JSON_ENTRY_BYTES)
+                            trackerDailyLogs = TrackerStorage.parseDailyLogsJson(text)
+                        }
+                        name == "tracker/tracker_achievements.json" -> {
+                            val text = readZipEntryText(zis, MAX_JSON_ENTRY_BYTES)
+                            trackerAchievements = TrackerStorage.parseAchievementsJson(text)
+                        }
                         else -> {
                             // Zip-slip / strict whitelist guard: ignore unrecognized entries
                         }
@@ -425,7 +590,11 @@ object BackupManager {
             roots = rootsList,
             recents = mergedRecents,
             bookmarks = bookmarksList,
-            thumbnails = thumbnails
+            thumbnails = thumbnails,
+            trackerBooks = trackerBooks,
+            trackerNotes = trackerNotes,
+            trackerDailyLogs = trackerDailyLogs,
+            trackerAchievements = trackerAchievements
         )
     }
 

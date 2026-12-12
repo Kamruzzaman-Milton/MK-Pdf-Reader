@@ -19,10 +19,19 @@ import com.example.data.repository.PdfRepository
 import com.example.data.settings.AppAccent
 import com.example.data.settings.AppSettings
 import com.example.data.settings.AppThemeMode
+import com.example.data.settings.DailyGoalMode
+import com.example.data.settings.GoalWidgetStyle
 import com.example.data.settings.LibraryFilter
 import com.example.data.settings.LibrarySort
 import com.example.data.settings.RecentViewMode
 import com.example.data.settings.SettingsRepository
+import com.example.data.tracker.BookEtaInfo
+import com.example.data.tracker.BookNote
+import com.example.data.tracker.BookNoteType
+import com.example.data.tracker.BookTrackerEntry
+import com.example.data.tracker.ReadingStatus
+import com.example.data.tracker.TodayGoalSummary
+import com.example.data.tracker.TrackerRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
@@ -33,11 +42,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.UUID
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -53,7 +64,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepository: SettingsRepository = SettingsRepository.getInstance(application)
     private val libraryRepository: LibraryRepository = LibraryRepository.getInstance(application)
+    private val trackerRepository: TrackerRepository = TrackerRepository.getInstance(application)
     val appSettings: StateFlow<AppSettings> = settingsRepository.settings
+    val todaySummary: StateFlow<TodayGoalSummary> = trackerRepository.todaySummary
+    val trackerBooks: StateFlow<Map<String, BookTrackerEntry>> = trackerRepository.books
+    val allBookNotes: StateFlow<List<BookNote>> = trackerRepository.notes
+    val noteCountsByDocKey: StateFlow<Map<String, Int>> = trackerRepository.notes
+        .map { notes -> notes.groupingBy { it.docKey }.eachCount() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = trackerRepository.notes.value.groupingBy { it.docKey }.eachCount()
+        )
 
     private val _homeSearchQuery = MutableStateFlow("")
     private val _storageUsedBytes = MutableStateFlow(0L)
@@ -303,5 +325,100 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 _isGeneratingSample.value = false
             }
         }
+    }
+
+    fun cycleDailyGoalMode() {
+        val modes = DailyGoalMode.entries
+        val currentIdx = modes.indexOf(appSettings.value.dailyGoalMode)
+        val next = modes[(currentIdx + 1) % modes.size]
+        settingsRepository.updateDailyGoalMode(next)
+    }
+
+    fun updateGoalConfig(
+        mode: DailyGoalMode,
+        pagesTarget: Int,
+        minutesTarget: Int,
+        yearlyBooksTarget: Int,
+        widgetStyle: GoalWidgetStyle
+    ) {
+        settingsRepository.updateDailyGoalMode(mode)
+        settingsRepository.updateDailyPagesTarget(pagesTarget)
+        settingsRepository.updateDailyMinutesTarget(minutesTarget)
+        settingsRepository.updateYearlyBooksTarget(yearlyBooksTarget)
+        settingsRepository.updateHomeGoalWidgetStyle(widgetStyle)
+    }
+
+    fun setBookStatus(
+        docKey: String,
+        uriString: String,
+        fileName: String,
+        pageCount: Int,
+        status: ReadingStatus
+    ) {
+        viewModelScope.launch {
+            trackerRepository.setBookStatusByKey(docKey, uriString, fileName, pageCount, status)
+        }
+    }
+
+    fun setBookRatingAndReview(
+        docKey: String,
+        uriString: String,
+        fileName: String,
+        pageCount: Int,
+        rating: Float,
+        reviewComment: String
+    ) {
+        viewModelScope.launch {
+            trackerRepository.setBookRatingAndReview(docKey, uriString, fileName, pageCount, rating, reviewComment)
+        }
+    }
+
+    fun updateBookDates(
+        docKey: String,
+        uriString: String,
+        fileName: String,
+        pageCount: Int,
+        startedAt: Long?,
+        finishedAt: Long?
+    ) {
+        viewModelScope.launch {
+            trackerRepository.updateBookDates(docKey, startedAt, finishedAt, uriString, fileName, pageCount)
+        }
+    }
+
+    fun addOrUpdateBookNote(
+        docKey: String,
+        fileName: String,
+        noteId: String?,
+        pageIndex: Int?,
+        noteType: BookNoteType,
+        title: String,
+        content: String
+    ) {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            trackerRepository.addOrUpdateNote(
+                BookNote(
+                    id = noteId ?: UUID.randomUUID().toString(),
+                    docKey = docKey,
+                    fileName = fileName,
+                    pageIndex = pageIndex,
+                    noteType = noteType,
+                    title = title,
+                    content = trimmed
+                )
+            )
+        }
+    }
+
+    fun deleteBookNote(noteId: String) {
+        viewModelScope.launch {
+            trackerRepository.deleteNote(noteId)
+        }
+    }
+
+    fun computeEta(item: PdfRecentItem, entry: BookTrackerEntry?): BookEtaInfo? {
+        return trackerRepository.computeEtaFor(item, entry)
     }
 }

@@ -34,6 +34,9 @@ import com.example.ui.library.LibraryViewModel
 import com.example.ui.reader.PdfReaderScreen
 import com.example.ui.reader.PdfReaderViewModel
 import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.tracker.ReadingTrackerScreen
+import com.example.ui.tracker.TrackerSettingsSheet
+import com.example.ui.tracker.TrackerViewModel
 
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.lifecycleScope
@@ -74,6 +77,7 @@ class MainActivity : ComponentActivity() {
     private val homeViewModel: HomeViewModel by viewModels()
     private val readerViewModel: PdfReaderViewModel by viewModels()
     private val libraryViewModel: LibraryViewModel by viewModels()
+    private val trackerViewModel: TrackerViewModel by viewModels()
     private var isReaderVisible: Boolean = false
     private var pendingIntentUri by mutableStateOf<Uri?>(null)
 
@@ -99,6 +103,7 @@ class MainActivity : ComponentActivity() {
                     homeViewModel = homeViewModel,
                     readerViewModel = readerViewModel,
                     libraryViewModel = libraryViewModel,
+                    trackerViewModel = trackerViewModel,
                     initialPdfUri = pendingIntentUri,
                     onIntentUriConsumed = { pendingIntentUri = null },
                     onKeepScreenAwakeChange = { keepAwake ->
@@ -177,6 +182,7 @@ fun MainAppContent(
     homeViewModel: HomeViewModel,
     readerViewModel: PdfReaderViewModel,
     libraryViewModel: LibraryViewModel,
+    trackerViewModel: TrackerViewModel,
     initialPdfUri: Uri? = null,
     onIntentUriConsumed: () -> Unit = {},
     onKeepScreenAwakeChange: (Boolean) -> Unit = {},
@@ -190,7 +196,12 @@ fun MainAppContent(
     var libraryLocation by rememberSaveable {
         mutableStateOf<String?>(null)
     }
+    var showReadingTracker by rememberSaveable {
+        mutableStateOf(false)
+    }
     var showLibrarySettings by remember { mutableStateOf(false) }
+    var showTrackerSettingsFromHome by remember { mutableStateOf(false) }
+    var requestOpenHomeSettings by remember { mutableStateOf(false) }
 
     val readerState by readerViewModel.uiState.collectAsStateWithLifecycle()
     val libraryRoots by libraryViewModel.roots.collectAsStateWithLifecycle()
@@ -201,6 +212,10 @@ fun MainAppContent(
     val isLibrarySearchActive by libraryViewModel.isSearchActive.collectAsStateWithLifecycle()
     val librarySearchQuery by libraryViewModel.searchQuery.collectAsStateWithLifecycle()
     val recentPdfs by homeViewModel.recentPdfs.collectAsStateWithLifecycle()
+    val libraryTrackerBooks by libraryViewModel.trackerBooks.collectAsStateWithLifecycle()
+    val libraryAllNotes by libraryViewModel.allBookNotes.collectAsStateWithLifecycle()
+    val libraryNoteCounts by libraryViewModel.noteCountsByDocKey.collectAsStateWithLifecycle()
+    val libraryTodaySummary by libraryViewModel.todaySummary.collectAsStateWithLifecycle()
 
     LaunchedEffect(libraryLocation) {
         libraryViewModel.setLocation(libraryLocation)
@@ -223,13 +238,17 @@ fun MainAppContent(
         }
     }
 
-    val openPdfUri: (Uri) -> Unit = { uri ->
+    val openPdfAtPage: (Uri, Int?) -> Unit = { uri, targetPage0 ->
         PdfDocumentStorage.takePersistablePermissionSafely(context, uri)
         scope.launch {
             val resolved = homeViewModel.resolveIdentityUri(uri)
             currentPdfUriString = resolved.toString()
-            readerViewModel.loadPdf(resolved)
+            readerViewModel.loadPdf(resolved, initialPageOverride = targetPage0)
         }
+    }
+
+    val openPdfUri: (Uri) -> Unit = { uri ->
+        openPdfAtPage(uri, null)
     }
 
     // Load initial or new-intent PDF if provided via Intent
@@ -267,11 +286,16 @@ fun MainAppContent(
     }
 
     // Ensure system back gesture when browsing library moves to parent folder or returns to Home
-    BackHandler(enabled = libraryLocation != null && currentPdfUriString == null) {
+    BackHandler(enabled = libraryLocation != null && !showReadingTracker && currentPdfUriString == null) {
         navigateUpLibrary()
     }
 
-    // Ensure system back gesture when reading a PDF returns to previous screen (Browser or Home) instead of exiting app
+    // Ensure system back gesture inside Reading Tracker returns to Home
+    BackHandler(enabled = showReadingTracker && currentPdfUriString == null) {
+        showReadingTracker = false
+    }
+
+    // Ensure system back gesture when reading a PDF returns to previous screen (Tracker, Browser or Home) instead of exiting app
     BackHandler(enabled = currentPdfUriString != null) {
         navigateBackToRecent()
     }
@@ -282,6 +306,16 @@ fun MainAppContent(
             PdfReaderScreen(
                 viewModel = readerViewModel,
                 onNavigateBack = navigateBackToRecent
+            )
+        } else if (showReadingTracker) {
+            ReadingTrackerScreen(
+                viewModel = trackerViewModel,
+                onNavigateBack = { showReadingTracker = false },
+                onOpenBookAtPage = openPdfAtPage,
+                onOpenBackupSettings = {
+                    showReadingTracker = false
+                    requestOpenHomeSettings = true
+                }
             )
         } else if (libraryLocation != null) {
             LibraryBrowserScreen(
@@ -332,6 +366,28 @@ fun MainAppContent(
                 },
                 onDeletePdfs = { pdfs, onComplete ->
                     libraryViewModel.deletePdfs(pdfs, onComplete)
+                },
+                trackerBooks = libraryTrackerBooks,
+                allBookNotes = libraryAllNotes,
+                noteCountsByDocKey = libraryNoteCounts,
+                todaySummary = libraryTodaySummary,
+                onSetBookStatus = { docKey, uriString, fileName, pageCount, status ->
+                    libraryViewModel.setBookStatusByKey(docKey, uriString, fileName, pageCount, status)
+                },
+                onBatchSetReadingStatus = { pdfs, matchedUrisByKey, pageCountsByKey, status ->
+                    libraryViewModel.batchSetReadingStatus(pdfs, matchedUrisByKey, pageCountsByKey, status)
+                },
+                onSaveRatingAndReview = { docKey, uriString, fileName, pageCount, rating, review ->
+                    libraryViewModel.setBookRatingAndReview(docKey, uriString, fileName, pageCount, rating, review)
+                },
+                onUpdateBookDates = { docKey, uriString, fileName, pageCount, startedAt, finishedAt ->
+                    libraryViewModel.updateBookDates(docKey, uriString, fileName, pageCount, startedAt, finishedAt)
+                },
+                onAddOrUpdateNote = { docKey, fileName, noteId, pageIdx, type, title, content ->
+                    libraryViewModel.addOrUpdateBookNote(docKey, fileName, noteId, pageIdx, type, title, content)
+                },
+                onDeleteNote = { noteId ->
+                    libraryViewModel.deleteBookNote(noteId)
                 }
             )
         } else {
@@ -363,7 +419,11 @@ fun MainAppContent(
                     libraryLocation = loc
                     libraryViewModel.setLocation(loc)
                 },
-                onOpenLibrarySettings = { showLibrarySettings = true }
+                onOpenLibrarySettings = { showLibrarySettings = true },
+                onOpenTracker = { showReadingTracker = true },
+                onOpenTrackerSettings = { showTrackerSettingsFromHome = true },
+                requestOpenSettingsSheet = requestOpenHomeSettings,
+                onOpenSettingsSheetHandled = { requestOpenHomeSettings = false }
             )
         }
     }
@@ -385,6 +445,32 @@ fun MainAppContent(
             },
             onToggleAutoRescan = { enabled -> libraryViewModel.setLibraryAutoRescan(enabled) },
             onDismiss = { showLibrarySettings = false }
+        )
+    }
+
+    if (showTrackerSettingsFromHome) {
+        TrackerSettingsSheet(
+            settings = librarySettings,
+            onUpdateDailyGoalMode = { trackerViewModel.updateDailyGoalMode(it) },
+            onUpdateDailyPagesTarget = { trackerViewModel.updateDailyPagesTarget(it) },
+            onUpdateDailyMinutesTarget = { trackerViewModel.updateDailyMinutesTarget(it) },
+            onUpdateYearlyBooksTarget = { trackerViewModel.updateYearlyBooksTarget(it) },
+            onUpdateShowHomeGoalWidget = { trackerViewModel.updateShowHomeGoalWidget(it) },
+            onUpdateHomeGoalWidgetStyle = { trackerViewModel.updateHomeGoalWidgetStyle(it) },
+            onUpdateShowEtaOnCards = { trackerViewModel.updateShowEtaOnCards(it) },
+            onUpdateShowTrackerBadgesOnCards = { trackerViewModel.updateShowTrackerBadgesOnCards(it) },
+            onUpdateAutoSetCurrentlyReading = { trackerViewModel.updateAutoSetCurrentlyReading(it) },
+            onUpdateAutoPromptFinishPercent = { trackerViewModel.updateAutoPromptFinishPercent(it) },
+            onUpdatePageDwellSeconds = { trackerViewModel.updatePageDwellSeconds(it) },
+            onUpdateStreakFreezePerWeek = { trackerViewModel.updateStreakFreezePerWeek(it) },
+            onUpdateWeekStartDay = { trackerViewModel.updateWeekStartDay(it) },
+            onUpdateDefaultChartRangeDays = { trackerViewModel.updateDefaultChartRangeDays(it) },
+            onUpdateDefaultChartMetric = { trackerViewModel.updateDefaultChartMetric(it) },
+            onUpdateHeatmapWeeks = { trackerViewModel.updateHeatmapWeeks(it) },
+            onUpdateShowGoalLineOnCharts = { trackerViewModel.updateShowGoalLineOnCharts(it) },
+            onOpenBackupSettings = { requestOpenHomeSettings = true },
+            onResetAllTrackerHistory = { trackerViewModel.resetAllTrackerHistory() },
+            onDismiss = { showTrackerSettingsFromHome = false }
         )
     }
 }

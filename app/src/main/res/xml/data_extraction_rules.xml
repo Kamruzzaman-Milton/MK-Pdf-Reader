@@ -4,6 +4,7 @@
         <include domain="file" path="pdf_directories" />
         <include domain="file" path="library/roots.json" />
         <include domain="file" path="thumbs" />
+        <include domain="file" path="tracker" />
         <include domain="file" path="recent_books.json" />
         <include domain="sharedpref" path="mk_pdf_settings.xml" />
         <include domain="sharedpref" path="mk_pdf_stats.xml" />
@@ -16,6 +17,7 @@
         <include domain="file" path="pdf_directories" />
         <include domain="file" path="library/roots.json" />
         <include domain="file" path="thumbs" />
+        <include domain="file" path="tracker" />
         <include domain="file" path="recent_books.json" />
         <include domain="sharedpref" path="mk_pdf_settings.xml" />
         <include domain="sharedpref" path="mk_pdf_stats.xml" />
